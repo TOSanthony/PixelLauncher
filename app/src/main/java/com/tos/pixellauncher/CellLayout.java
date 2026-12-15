@@ -21,16 +21,25 @@ public class CellLayout extends ViewGroup {
         }
     }
 
+    public int cols = COLS;
+    public int rows = ROWS;
+
+    public void setGrid(int c, int r) {
+        cols = c;
+        rows = r;
+        requestLayout();
+    }
+
     public CellLayout(Context c) {
         super(c);
     }
 
     public float cellW() {
-        return (getWidth() - getPaddingLeft() - getPaddingRight()) / (float) COLS;
+        return (getWidth() - getPaddingLeft() - getPaddingRight()) / (float) cols;
     }
 
     public float cellH() {
-        return (getHeight() - getPaddingTop() - getPaddingBottom()) / (float) ROWS;
+        return (getHeight() - getPaddingTop() - getPaddingBottom()) / (float) rows;
     }
 
     @Override
@@ -38,8 +47,8 @@ public class CellLayout extends ViewGroup {
         int w = MeasureSpec.getSize(wms);
         int h = MeasureSpec.getSize(hms);
         setMeasuredDimension(w, h);
-        float cw = (w - getPaddingLeft() - getPaddingRight()) / (float) COLS;
-        float ch = (h - getPaddingTop() - getPaddingBottom()) / (float) ROWS;
+        float cw = (w - getPaddingLeft() - getPaddingRight()) / (float) cols;
+        float ch = (h - getPaddingTop() - getPaddingBottom()) / (float) rows;
         for (int i = 0; i < getChildCount(); i++) {
             View v = getChildAt(i);
             LP lp = (LP) v.getLayoutParams();
@@ -50,8 +59,8 @@ public class CellLayout extends ViewGroup {
 
     @Override
     protected void onLayout(boolean changed, int l, int t, int r, int b) {
-        float cw = ((r - l) - getPaddingLeft() - getPaddingRight()) / (float) COLS;
-        float ch = ((b - t) - getPaddingTop() - getPaddingBottom()) / (float) ROWS;
+        float cw = ((r - l) - getPaddingLeft() - getPaddingRight()) / (float) cols;
+        float ch = ((b - t) - getPaddingTop() - getPaddingBottom()) / (float) rows;
         for (int i = 0; i < getChildCount(); i++) {
             View v = getChildAt(i);
             LP lp = (LP) v.getLayoutParams();

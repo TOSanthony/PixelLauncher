@@ -102,6 +102,12 @@ public class MainActivity extends Activity {
     private static final int REQ_BIND = 11;
     private static final int REQ_CONFIG = 12;
     private static final int REQ_ICON = 13;
+    private static final int REQ_BACKUP = 14;
+    private static final int REQ_RESTORE = 15;
+    private int homeCols = 4, homeRows = 5, drawerCols = 4;
+    private float iconScale = 1f;
+    private boolean showLabels = true, showDock = true, showSearch = true, lockLayout = false;
+    private LinearLayout suggestBox, suggestRow;
     private String pendingIconKey = null;
 
     static class App {
@@ -225,6 +231,7 @@ public class MainActivity extends Activity {
         prefs = getSharedPreferences("launcher", MODE_PRIVATE);
         awm = AppWidgetManager.getInstance(this);
         host = new AppWidgetHost(this, HOST_ID);
+        loadSettings();
 
         Window w = getWindow();
         w.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
@@ -237,6 +244,8 @@ public class MainActivity extends Activity {
         }
 
         buildUi();
+        dock.setVisibility(showDock ? View.VISIBLE : View.GONE);
+        searchSlot.setVisibility(showSearch ? View.VISIBLE : View.GONE);
         setupGestures();
 
         IntentFilter f = new IntentFilter();
@@ -307,6 +316,10 @@ public class MainActivity extends Activity {
             } else {
                 cancelPendingWidget();
             }
+        } else if (requestCode == REQ_BACKUP) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) writeBackup(data.getData());
+        } else if (requestCode == REQ_RESTORE) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null) readBackup(data.getData());
         } else if (requestCode == REQ_ICON) {
             if (resultCode == RESULT_OK && data != null && data.getData() != null && pendingIconKey != null) {
                 saveCustomIcon(data.getData(), pendingIconKey);
@@ -512,8 +525,25 @@ public class MainActivity extends Activity {
         sLp.setMargins(dp(16), dp(16), dp(16), dp(8));
         drawerContent.addView(drawerSearch, sLp);
 
+        suggestBox = new LinearLayout(this);
+        suggestBox.setOrientation(LinearLayout.VERTICAL);
+        suggestBox.setPadding(dp(8), dp(4), dp(8), dp(8));
+        suggestBox.setVisibility(View.GONE);
+        TextView sTitle = new TextView(this);
+        sTitle.setText("Suggestions");
+        sTitle.setTextColor(0xFFB8B8C0);
+        sTitle.setTextSize(12);
+        sTitle.setPadding(dp(10), dp(4), 0, dp(2));
+        suggestBox.addView(sTitle);
+        suggestRow = new LinearLayout(this);
+        suggestRow.setOrientation(LinearLayout.HORIZONTAL);
+        suggestBox.addView(suggestRow, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        drawerContent.addView(suggestBox, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
         drawerGrid = new GridView(this);
-        drawerGrid.setNumColumns(COLUMNS);
+        drawerGrid.setNumColumns(drawerCols);
         drawerGrid.setVerticalSpacing(dp(12));
         drawerGrid.setSelector(new android.graphics.drawable.ColorDrawable(Color.TRANSPARENT));
         drawerGrid.setOverScrollMode(View.OVER_SCROLL_NEVER);
@@ -619,7 +649,7 @@ public class MainActivity extends Activity {
         ImageView iv = new ImageView(this);
         Drawable.ConstantState cs = a.icon.getConstantState();
         iv.setImageDrawable(cs != null ? cs.newDrawable(getResources()) : a.icon);
-        cell.addView(iv, new LinearLayout.LayoutParams(dp(54), dp(54)));
+        cell.addView(iv, new LinearLayout.LayoutParams(Math.round(dp(54) * iconScale), Math.round(dp(54) * iconScale)));
 
         if (withLabel) {
             TextView tv = new TextView(this);
@@ -644,6 +674,7 @@ public class MainActivity extends Activity {
     private CellLayout newPageView() {
         CellLayout cl = new CellLayout(this);
         cl.setPadding(dp(12), dp(4), dp(12), dp(4));
+        cl.setGrid(homeCols, homeRows);
         cl.setOnLongClickListener(v -> {
             showHomeMenu();
             return true;
@@ -676,7 +707,7 @@ public class MainActivity extends Activity {
             } else {
                 final App a = byKey.get(it.key);
                 if (a == null) continue; // appli absente : on garde la donnée sans l'afficher
-                v = makeCell(a, true, false);
+                v = makeCell(a, showLabels, false);
                 final Item fit = it;
                 v.setOnLongClickListener(view -> {
                     Drag d = new Drag();
@@ -748,6 +779,8 @@ public class MainActivity extends Activity {
                 App a = new App();
                 a.label = String.valueOf(ri.loadLabel(pm));
                 a.cn = new ComponentName(ri.activityInfo.packageName, ri.activityInfo.name);
+                String custom = prefs.getString("name_" + a.key(), null);
+                if (custom != null && !custom.isEmpty()) a.label = custom;
                 a.icon = pickIcon(ri, a, packRes, packMap, ppkg);
                 list.add(a);
             }
@@ -1083,7 +1116,7 @@ public class MainActivity extends Activity {
     }
 
     private boolean isFree(int page, int col, int row, int sx, int sy, Item ignore) {
-        if (col < 0 || row < 0 || col + sx > CellLayout.COLS || row + sy > CellLayout.ROWS) return false;
+        if (col < 0 || row < 0 || col + sx > homeCols || row + sy > homeRows) return false;
         for (Item o : items) {
             if (o == ignore || o.page != page || !occupies(o)) continue;
             if (col < o.col + o.sx && o.col < col + sx && row < o.row + o.sy && o.row < row + sy) {
@@ -1094,8 +1127,8 @@ public class MainActivity extends Activity {
     }
 
     private int[] findFree(int page, int sx, int sy, Item ignore) {
-        for (int r = 0; r + sy <= CellLayout.ROWS; r++) {
-            for (int c = 0; c + sx <= CellLayout.COLS; c++) {
+        for (int r = 0; r + sy <= homeRows; r++) {
+            for (int c = 0; c + sx <= homeCols; c++) {
                 if (isFree(page, c, r, sx, sy, ignore)) return new int[]{c, r};
             }
         }
@@ -1105,8 +1138,8 @@ public class MainActivity extends Activity {
     private int[] nearestFree(int page, int col, int row, int sx, int sy, Item ignore) {
         int[] best = null;
         int bestD = Integer.MAX_VALUE;
-        for (int r = 0; r + sy <= CellLayout.ROWS; r++) {
-            for (int c = 0; c + sx <= CellLayout.COLS; c++) {
+        for (int r = 0; r + sy <= homeRows; r++) {
+            for (int c = 0; c + sx <= homeCols; c++) {
                 if (!isFree(page, c, r, sx, sy, ignore)) continue;
                 int d = Math.abs(c - col) + Math.abs(r - row);
                 if (d < bestD) {
@@ -1167,6 +1200,10 @@ public class MainActivity extends Activity {
 
     private void beginDrag(Drag d, View src) {
         if (drag != null) return;
+        if (lockLayout && d.src != 0) {
+            Toast.makeText(this, "Disposition verrouillée (Paramètres du lanceur)", Toast.LENGTH_SHORT).show();
+            return;
+        }
         drag = d;
         d.srcView = src;
         d.startX = lastX;
@@ -1276,6 +1313,7 @@ public class MainActivity extends Activity {
     }
 
     private boolean inDockRegion(float y) {
+        if (!showDock) return false;
         int[] l = new int[2];
         dock.getLocationOnScreen(l);
         return y >= l[1] - dp(8) && y <= l[1] + dock.getHeight() + dp(8);
@@ -1297,8 +1335,8 @@ public class MainActivity extends Activity {
             col = (int) Math.floor((x - loc[0] - cl.getPaddingLeft()) / cw);
             row = (int) Math.floor((y - loc[1] - cl.getPaddingTop()) / ch);
         }
-        col = Math.max(0, Math.min(col, CellLayout.COLS - d.sx));
-        row = Math.max(0, Math.min(row, CellLayout.ROWS - d.sy));
+        col = Math.max(0, Math.min(col, homeCols - d.sx));
+        row = Math.max(0, Math.min(row, homeRows - d.sy));
         int[] s = nearestFree(page, col, row, d.sx, d.sy, d.item);
         return s == null ? null : new int[]{page, s[0], s[1]};
     }
@@ -1369,6 +1407,7 @@ public class MainActivity extends Activity {
     }
 
     private boolean dropOnDock(Drag d, float x) {
+        if (lockLayout) return false;
         String k = d.app.key();
         List<String> nd = new ArrayList<>(dockKeys);
         boolean wasIn = nd.remove(k);
@@ -1386,6 +1425,10 @@ public class MainActivity extends Activity {
     }
 
     private boolean dropOnHome(Drag d, float x, float y) {
+        if (lockLayout) {
+            Toast.makeText(this, "Disposition verrouillée", Toast.LENGTH_SHORT).show();
+            return false;
+        }
         int[] s = targetSpot(d, x, y);
         if (s == null) {
             Toast.makeText(this, "Pas de place sur cette page", Toast.LENGTH_SHORT).show();
@@ -1410,8 +1453,13 @@ public class MainActivity extends Activity {
     private void showItemMenu(Drag d) {
         if (d.item != null && d.item.widget) {
             PopupMenu m = new PopupMenu(this, d.srcView);
-            m.getMenu().add(0, 1, 0, "Retirer le widget");
+            m.getMenu().add(0, 2, 0, "Redimensionner");
+            m.getMenu().add(0, 1, 1, "Retirer le widget");
             m.setOnMenuItemClickListener(i -> {
+                if (i.getItemId() == 2) {
+                    resizeWidget(d.item);
+                    return true;
+                }
                 removeItem(d.item);
                 saveAll();
                 refreshHome();
@@ -1438,6 +1486,7 @@ public class MainActivity extends Activity {
         if (canDelete) labels.add("Supprimer cette page");
         labels.add("En un coup d'œil (Pixel)");
         labels.add("Barre de recherche Google");
+        labels.add("Paramètres du lanceur");
         labels.add("Pack d'icônes");
         labels.add("Réinitialiser l'accueil (style Pixel)");
         labels.add("Fond d'écran");
@@ -1455,6 +1504,8 @@ public class MainActivity extends Activity {
                         startGlanceWidget();
                     } else if (l.equals("Barre de recherche Google")) {
                         startGoogleSearchWidget();
+                    } else if (l.equals("Paramètres du lanceur")) {
+                        showSettings();
                     } else if (l.equals("Pack d'icônes")) {
                         showIconPackPicker();
                     } else if (l.startsWith("Réinitialiser")) {
@@ -1663,8 +1714,8 @@ public class MainActivity extends Activity {
             sx = (int) Math.ceil((p.minWidth / den + 30) / 70.0);
             sy = (int) Math.ceil((p.minHeight / den + 30) / 70.0);
         }
-        sx = Math.max(1, Math.min(sx, CellLayout.COLS));
-        sy = Math.max(1, Math.min(sy, CellLayout.ROWS));
+        sx = Math.max(1, Math.min(sx, homeCols));
+        sy = Math.max(1, Math.min(sy, homeRows));
         return new int[]{sx, sy};
     }
 
@@ -1969,17 +2020,397 @@ public class MainActivity extends Activity {
         glanceText.setVisibility(View.GONE);
     }
 
+    // ------------------------------------------------------------------ paramètres du lanceur
+
+    private void loadSettings() {
+        homeCols = prefs.getInt("cols", 4);
+        homeRows = prefs.getInt("rows", 5);
+        drawerCols = prefs.getInt("dcols", 4);
+        iconScale = prefs.getInt("iscale", 100) / 100f;
+        showLabels = prefs.getBoolean("labels", true);
+        showDock = prefs.getBoolean("dockOn", true);
+        showSearch = prefs.getBoolean("searchOn", true);
+        lockLayout = prefs.getBoolean("lock", false);
+    }
+
+    private int[] range(int n) {
+        int[] r = new int[n];
+        for (int i = 0; i < n; i++) r[i] = i + 1;
+        return r;
+    }
+
+    private void chooseNumber(String title, final int[] values, int current,
+                              final java.util.function.IntConsumer cb) {
+        String[] labels = new String[values.length];
+        int checked = 0;
+        for (int i = 0; i < values.length; i++) {
+            labels[i] = String.valueOf(values[i]);
+            if (values[i] == current) checked = i;
+        }
+        new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                .setTitle(title)
+                .setSingleChoiceItems(labels, checked, (dlg, which) -> {
+                    dlg.dismiss();
+                    cb.accept(values[which]);
+                })
+                .setNegativeButton("Annuler", null)
+                .show();
+    }
+
+    private void showSettings() {
+        final String[] labels = {
+                "Colonnes de l'accueil : " + homeCols,
+                "Lignes de l'accueil : " + homeRows,
+                "Colonnes du tiroir : " + drawerCols,
+                "Taille des icônes : " + Math.round(iconScale * 100) + " %",
+                "Noms sous les icônes : " + (showLabels ? "oui" : "non"),
+                "Dock : " + (showDock ? "affiché" : "masqué"),
+                "Barre de recherche : " + (showSearch ? "affichée" : "masquée"),
+                "Disposition verrouillée : " + (lockLayout ? "oui" : "non"),
+                "Applis masquées…",
+                "Sauvegarder la disposition",
+                "Restaurer une sauvegarde"
+        };
+        new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                .setTitle("Paramètres du lanceur")
+                .setItems(labels, (dlg, which) -> {
+                    switch (which) {
+                        case 0:
+                            chooseNumber("Colonnes de l'accueil", new int[]{4, 5, 6}, homeCols, v -> {
+                                homeCols = v;
+                                prefs.edit().putInt("cols", v).apply();
+                                applySettings();
+                            });
+                            break;
+                        case 1:
+                            chooseNumber("Lignes de l'accueil", new int[]{5, 6, 7}, homeRows, v -> {
+                                homeRows = v;
+                                prefs.edit().putInt("rows", v).apply();
+                                applySettings();
+                            });
+                            break;
+                        case 2:
+                            chooseNumber("Colonnes du tiroir", new int[]{4, 5, 6}, drawerCols, v -> {
+                                drawerCols = v;
+                                prefs.edit().putInt("dcols", v).apply();
+                                applySettings();
+                            });
+                            break;
+                        case 3:
+                            chooseNumber("Taille des icônes (%)", new int[]{80, 90, 100, 110, 120},
+                                    Math.round(iconScale * 100), v -> {
+                                        iconScale = v / 100f;
+                                        prefs.edit().putInt("iscale", v).apply();
+                                        applySettings();
+                                    });
+                            break;
+                        case 4:
+                            showLabels = !showLabels;
+                            prefs.edit().putBoolean("labels", showLabels).apply();
+                            applySettings();
+                            break;
+                        case 5:
+                            showDock = !showDock;
+                            prefs.edit().putBoolean("dockOn", showDock).apply();
+                            applySettings();
+                            break;
+                        case 6:
+                            showSearch = !showSearch;
+                            prefs.edit().putBoolean("searchOn", showSearch).apply();
+                            applySettings();
+                            break;
+                        case 7:
+                            lockLayout = !lockLayout;
+                            prefs.edit().putBoolean("lock", lockLayout).apply();
+                            applySettings();
+                            break;
+                        case 8:
+                            showHiddenApps();
+                            break;
+                        case 9:
+                            try {
+                                Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                                i.addCategory(Intent.CATEGORY_OPENABLE);
+                                i.setType("application/json");
+                                i.putExtra(Intent.EXTRA_TITLE, "pixel-launcher-sauvegarde.json");
+                                startActivityForResult(i, REQ_BACKUP);
+                            } catch (Exception e) {
+                                Toast.makeText(this, "Impossible de créer le fichier", Toast.LENGTH_SHORT).show();
+                            }
+                            break;
+                        default:
+                            try {
+                                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                                i.addCategory(Intent.CATEGORY_OPENABLE);
+                                i.setType("*/*");
+                                startActivityForResult(i, REQ_RESTORE);
+                            } catch (Exception e) {
+                                Toast.makeText(this, "Impossible d'ouvrir le sélecteur", Toast.LENGTH_SHORT).show();
+                            }
+                            break;
+                    }
+                })
+                .show();
+    }
+
+    private void applySettings() {
+        reflow();
+        dock.setVisibility(showDock ? View.VISIBLE : View.GONE);
+        searchSlot.setVisibility(showSearch ? View.VISIBLE : View.GONE);
+        drawerGrid.setNumColumns(drawerCols);
+        saveAll();
+        refreshHome();
+        filterDrawer(drawerSearch.getText().toString());
+        ui.post(this::showSettings);
+    }
+
+    /** Replace les éléments qui ne tiennent plus dans la grille après un changement de taille. */
+    private void reflow() {
+        List<Item> bad = new ArrayList<>();
+        for (Item it : items) {
+            it.sx = Math.min(it.sx, homeCols);
+            it.sy = Math.min(it.sy, homeRows);
+            if (it.col + it.sx > homeCols || it.row + it.sy > homeRows) bad.add(it);
+        }
+        items.removeAll(bad);
+        for (Item it : bad) {
+            if (!placeItem(it) && it.widget) {
+                try {
+                    host.deleteAppWidgetId(it.widgetId);
+                } catch (Exception ignored) {
+                }
+            }
+        }
+    }
+
+    private java.util.Set<String> hiddenSet() {
+        java.util.Set<String> s = new java.util.HashSet<>();
+        String v = prefs.getString("hidden", "");
+        if (v != null && !v.isEmpty()) Collections.addAll(s, v.split(";"));
+        return s;
+    }
+
+    private void saveHidden(java.util.Set<String> s) {
+        prefs.edit().putString("hidden", TextUtils.join(";", s)).apply();
+    }
+
+    private void showHiddenApps() {
+        final List<App> hid = new ArrayList<>();
+        java.util.Set<String> hs = hiddenSet();
+        for (App a : apps) if (hs.contains(a.key())) hid.add(a);
+        if (hid.isEmpty()) {
+            Toast.makeText(this, "Aucune appli masquée", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String[] names = new String[hid.size()];
+        final boolean[] checked = new boolean[hid.size()];
+        for (int i = 0; i < hid.size(); i++) {
+            names[i] = hid.get(i).label;
+            checked[i] = true;
+        }
+        new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                .setTitle("Applis masquées (décoche pour réafficher)")
+                .setMultiChoiceItems(names, checked, (dlg, i, c) -> checked[i] = c)
+                .setPositiveButton("OK", (dlg, w) -> {
+                    java.util.Set<String> s = hiddenSet();
+                    for (int i = 0; i < hid.size(); i++) {
+                        if (!checked[i]) s.remove(hid.get(i).key());
+                    }
+                    saveHidden(s);
+                    filterDrawer(drawerSearch.getText().toString());
+                })
+                .setNegativeButton("Annuler", null)
+                .show();
+    }
+
+    private void renameApp(final App a) {
+        final EditText et = new EditText(this);
+        et.setText(a.label);
+        et.setSelectAllOnFocus(true);
+        et.setSingleLine(true);
+        et.setTextColor(Color.WHITE);
+        et.setPadding(dp(20), dp(12), dp(20), dp(12));
+        new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                .setTitle("Renommer")
+                .setView(et)
+                .setPositiveButton("OK", (dlg, w) -> {
+                    String n = et.getText().toString().trim();
+                    SharedPreferences.Editor e = prefs.edit();
+                    if (n.isEmpty()) e.remove("name_" + a.key());
+                    else e.putString("name_" + a.key(), n);
+                    e.apply();
+                    loadApps();
+                })
+                .setNegativeButton("Annuler", null)
+                .show();
+    }
+
+    private void resizeWidget(final Item it) {
+        chooseNumber("Largeur (cases)", range(homeCols), it.sx, w ->
+                chooseNumber("Hauteur (cases)", range(homeRows), it.sy, h -> {
+                    int[] s = nearestFree(it.page, Math.min(it.col, homeCols - w),
+                            Math.min(it.row, homeRows - h), w, h, it);
+                    if (s == null) {
+                        Toast.makeText(this, "Pas assez de place ici", Toast.LENGTH_SHORT).show();
+                        return;
+                    }
+                    it.sx = w;
+                    it.sy = h;
+                    it.col = s[0];
+                    it.row = s[1];
+                    saveAll();
+                    refreshHome();
+                }));
+    }
+
+    private void updateSuggestions(boolean show) {
+        suggestRow.removeAllViews();
+        if (!show) {
+            suggestBox.setVisibility(View.GONE);
+            return;
+        }
+        java.util.Set<String> hs = hiddenSet();
+        final Map<String, Integer> counts = new HashMap<>();
+        List<App> sorted = new ArrayList<>();
+        for (App a : apps) {
+            int c = prefs.getInt("cnt_" + a.key(), 0);
+            if (c > 0 && !hs.contains(a.key())) {
+                counts.put(a.key(), c);
+                sorted.add(a);
+            }
+        }
+        Collections.sort(sorted, new Comparator<App>() {
+            @Override
+            public int compare(App x, App y) {
+                return counts.get(y.key()) - counts.get(x.key());
+            }
+        });
+        if (sorted.isEmpty()) {
+            suggestBox.setVisibility(View.GONE);
+            return;
+        }
+        suggestBox.setVisibility(View.VISIBLE);
+        int n = Math.min(drawerCols, sorted.size());
+        for (int i = 0; i < drawerCols; i++) {
+            if (i < n) {
+                suggestRow.addView(makeCell(sorted.get(i), true, true),
+                        new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            } else {
+                suggestRow.addView(new View(this),
+                        new LinearLayout.LayoutParams(0, 1, 1f));
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ sauvegarde / restauration
+
+    private String buildBackup() throws Exception {
+        JSONObject o = new JSONObject();
+        JSONArray arr = new JSONArray();
+        for (Item it : items) {
+            if (it.widget) continue; // un widget est lié à ce téléphone : non restaurable
+            JSONObject j = new JSONObject();
+            j.put("k", it.key);
+            j.put("p", it.page);
+            j.put("c", it.col);
+            j.put("r", it.row);
+            arr.put(j);
+        }
+        o.put("items", arr);
+        o.put("pages", pageCount);
+        o.put("dock", TextUtils.join(";", dockKeys));
+        o.put("hidden", prefs.getString("hidden", ""));
+        o.put("cols", homeCols);
+        o.put("rows", homeRows);
+        o.put("dcols", drawerCols);
+        o.put("iscale", Math.round(iconScale * 100));
+        o.put("labels", showLabels);
+        return o.toString(2);
+    }
+
+    private void writeBackup(final Uri uri) {
+        final String json;
+        try {
+            json = buildBackup();
+        } catch (Exception e) {
+            return;
+        }
+        io.execute(() -> {
+            try {
+                java.io.OutputStream os = getContentResolver().openOutputStream(uri);
+                os.write(json.getBytes("UTF-8"));
+                os.close();
+                ui.post(() -> Toast.makeText(this, "Disposition sauvegardée", Toast.LENGTH_SHORT).show());
+            } catch (Exception e) {
+                ui.post(() -> Toast.makeText(this, "Échec de la sauvegarde", Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
+    private void readBackup(final Uri uri) {
+        io.execute(() -> {
+            try {
+                InputStream in = getContentResolver().openInputStream(uri);
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[8192];
+                int n;
+                while ((n = in.read(buf)) > 0) bos.write(buf, 0, n);
+                in.close();
+                final String json = bos.toString("UTF-8");
+                ui.post(() -> applyBackup(json));
+            } catch (Exception e) {
+                ui.post(() -> Toast.makeText(this, "Fichier illisible", Toast.LENGTH_SHORT).show());
+            }
+        });
+    }
+
+    private void applyBackup(String json) {
+        try {
+            JSONObject o = new JSONObject(json);
+            for (Item it : new ArrayList<>(items)) removeItem(it);
+            JSONArray arr = o.getJSONArray("items");
+            for (int i = 0; i < arr.length(); i++) {
+                JSONObject j = arr.getJSONObject(i);
+                Item it = new Item();
+                it.key = j.getString("k");
+                it.page = j.optInt("p", 0);
+                it.col = j.optInt("c", 0);
+                it.row = j.optInt("r", 0);
+                items.add(it);
+            }
+            pageCount = Math.max(1, Math.min(MAX_PAGES, o.optInt("pages", 1)));
+            dockKeys.clear();
+            String d = o.optString("dock", "");
+            if (!d.isEmpty()) Collections.addAll(dockKeys, d.split(";"));
+            homeCols = o.optInt("cols", homeCols);
+            homeRows = o.optInt("rows", homeRows);
+            drawerCols = o.optInt("dcols", drawerCols);
+            iconScale = o.optInt("iscale", Math.round(iconScale * 100)) / 100f;
+            showLabels = o.optBoolean("labels", showLabels);
+            prefs.edit().putString("hidden", o.optString("hidden", ""))
+                    .putInt("cols", homeCols).putInt("rows", homeRows).putInt("dcols", drawerCols)
+                    .putInt("iscale", Math.round(iconScale * 100)).putBoolean("labels", showLabels).apply();
+            applySettings();
+            Toast.makeText(this, "Disposition restaurée (les widgets sont à remettre)", Toast.LENGTH_LONG).show();
+        } catch (Exception e) {
+            Toast.makeText(this, "Sauvegarde invalide", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     // ------------------------------------------------------------------ tiroir
 
     private void filterDrawer(String query) {
         filtered.clear();
         String q = query.trim().toLowerCase(Locale.getDefault());
+        java.util.Set<String> hidden = hiddenSet();
         for (App a : apps) {
-            if (q.isEmpty() || a.label.toLowerCase(Locale.getDefault()).contains(q)) {
-                filtered.add(a);
-            }
+            boolean match = q.isEmpty() || a.label.toLowerCase(Locale.getDefault()).contains(q);
+            if (!match) continue;
+            if (q.isEmpty() && hidden.contains(a.key())) continue;
+            filtered.add(a);
         }
         drawerAdapter.notifyDataSetChanged();
+        updateSuggestions(q.isEmpty());
     }
 
     private void openDrawer(boolean focusSearch) {
@@ -1988,6 +2419,7 @@ public class MainActivity extends Activity {
             return;
         }
         drawerOpen = true;
+        filterDrawer(drawerSearch.getText().toString());
         int h = root.getHeight() > 0 ? root.getHeight() : dp(800);
         drawer.setTranslationY(h);
         drawer.setVisibility(View.VISIBLE);
@@ -2108,6 +2540,7 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------ actions
 
     private void launch(App a, View v) {
+        prefs.edit().putInt("cnt_" + a.key(), prefs.getInt("cnt_" + a.key(), 0) + 1).apply();
         Intent i = new Intent(Intent.ACTION_MAIN)
                 .addCategory(Intent.CATEGORY_LAUNCHER)
                 .setComponent(a.cn)
@@ -2150,6 +2583,8 @@ public class MainActivity extends Activity {
         if (!isSystemApp(a.cn.getPackageName())) {
             m.add(0, 6, 3, "Désinstaller");
         }
+        m.add(0, 9, 4, hiddenSet().contains(k) ? "Afficher dans le tiroir" : "Masquer dans le tiroir");
+        m.add(0, 10, 4, "Renommer");
         m.add(0, 7, 4, "Changer l'icône");
         if (prefs.getString("icon_" + k, null) != null) {
             m.add(0, 8, 5, "Rétablir l'icône d'origine");
@@ -2193,6 +2628,16 @@ public class MainActivity extends Activity {
                                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                     } catch (Exception ignored) {
                     }
+                    return true;
+                case 9: {
+                    java.util.Set<String> hs = hiddenSet();
+                    if (!hs.remove(k)) hs.add(k);
+                    saveHidden(hs);
+                    filterDrawer(drawerSearch.getText().toString());
+                    return true;
+                }
+                case 10:
+                    renameApp(a);
                     return true;
                 case 7:
                     chooseIconImage(k);
