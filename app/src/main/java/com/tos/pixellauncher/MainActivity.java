@@ -3,6 +3,15 @@ package com.tos.pixellauncher;
 import android.app.Activity;
 import android.app.ActivityOptions;
 import android.app.AlertDialog;
+import android.app.SearchManager;
+import android.app.WallpaperColors;
+import android.app.WallpaperManager;
+import android.app.admin.DevicePolicyManager;
+import android.content.pm.LauncherApps;
+import android.content.pm.ShortcutInfo;
+import android.graphics.Path;
+import android.graphics.RectF;
+import android.graphics.drawable.AdaptiveIconDrawable;
 import android.appwidget.AppWidgetHost;
 import android.appwidget.AppWidgetHostView;
 import android.appwidget.AppWidgetManager;
@@ -108,6 +117,9 @@ public class MainActivity extends Activity {
     private float iconScale = 1f;
     private boolean showLabels = true, showDock = true, showSearch = true, lockLayout = false;
     private LinearLayout suggestBox, suggestRow;
+    private int iconShape = 0;
+    private boolean themedIcons = false, showDots = true, hideStatus = false, notifDots = true,
+            dtapLock = false, darkText = false;
     private String pendingIconKey = null;
 
     static class App {
@@ -234,9 +246,8 @@ public class MainActivity extends Activity {
         loadSettings();
 
         Window w = getWindow();
-        w.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
-                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
+        updateWallpaperColors();
+        applySystemUi();
         w.setStatusBarColor(Color.TRANSPARENT);
         w.setNavigationBarColor(Color.TRANSPARENT);
         if (Build.VERSION.SDK_INT >= 29) {
@@ -244,6 +255,8 @@ public class MainActivity extends Activity {
         }
 
         buildUi();
+        styleGlance();
+        NotifService.onChange = () -> ui.post(this::refreshDotsSafe);
         dock.setVisibility(showDock ? View.VISIBLE : View.GONE);
         searchSlot.setVisibility(showSearch ? View.VISIBLE : View.GONE);
         setupGestures();
@@ -283,6 +296,7 @@ public class MainActivity extends Activity {
             unregisterReceiver(pkgReceiver);
         } catch (Exception ignored) {
         }
+        NotifService.onChange = null;
         io.shutdown();
         net.shutdown();
     }
@@ -515,6 +529,8 @@ public class MainActivity extends Activity {
             if (actionId == EditorInfo.IME_ACTION_SEARCH || enter) {
                 if (!filtered.isEmpty()) {
                     launch(filtered.get(0), drawerSearch);
+                } else if (v.getText().toString().trim().length() > 0) {
+                    webSearch(v.getText().toString().trim());
                 }
                 return true;
             }
@@ -649,18 +665,32 @@ public class MainActivity extends Activity {
         ImageView iv = new ImageView(this);
         Drawable.ConstantState cs = a.icon.getConstantState();
         iv.setImageDrawable(cs != null ? cs.newDrawable(getResources()) : a.icon);
-        cell.addView(iv, new LinearLayout.LayoutParams(Math.round(dp(54) * iconScale), Math.round(dp(54) * iconScale)));
+        int sz = Math.round(dp(54) * iconScale);
+        FrameLayout box = new FrameLayout(this);
+        box.addView(iv, new FrameLayout.LayoutParams(sz, sz));
+        if (notifDots && NotifService.active.contains(a.cn.getPackageName())) {
+            View dot = new View(this);
+            GradientDrawable g = new GradientDrawable();
+            g.setShape(GradientDrawable.OVAL);
+            g.setColor(0xFFFFFFFF);
+            g.setStroke(dp(1), 0x55000000);
+            dot.setBackground(g);
+            FrameLayout.LayoutParams dlp = new FrameLayout.LayoutParams(dp(11), dp(11), Gravity.TOP | Gravity.END);
+            dlp.setMargins(0, dp(1), dp(1), 0);
+            box.addView(dot, dlp);
+        }
+        cell.addView(box, new LinearLayout.LayoutParams(sz, sz));
 
         if (withLabel) {
             TextView tv = new TextView(this);
             tv.setText(a.label);
-            tv.setTextColor(Color.WHITE);
+            tv.setTextColor(inDrawer ? Color.WHITE : homeText());
             tv.setTextSize(11.5f);
             tv.setSingleLine(true);
             tv.setEllipsize(TextUtils.TruncateAt.END);
             tv.setGravity(Gravity.CENTER);
             tv.setPadding(dp(2), dp(4), dp(2), 0);
-            if (!inDrawer) {
+            if (!inDrawer && !darkText) {
                 tv.setShadowLayer(dp(3), 0, dp(1), 0x99000000);
             }
             cell.addView(tv, new LinearLayout.LayoutParams(
@@ -744,7 +774,7 @@ public class MainActivity extends Activity {
         if (!force && cur == lastDotPage && dots.getChildCount() == pageCount) return;
         lastDotPage = cur;
         dots.removeAllViews();
-        dots.setVisibility(pageCount > 1 ? View.VISIBLE : View.INVISIBLE);
+        dots.setVisibility(pageCount > 1 && showDots ? View.VISIBLE : View.INVISIBLE);
         for (int i = 0; i < pageCount; i++) {
             View d = new View(this);
             GradientDrawable g = new GradientDrawable();
@@ -957,7 +987,7 @@ public class MainActivity extends Activity {
                 }
             }
         }
-        return ri.loadIcon(pm);
+        return styleIcon(ri.loadIcon(pm));
     }
 
     private void showIconPackPicker() {
@@ -2031,6 +2061,12 @@ public class MainActivity extends Activity {
         showDock = prefs.getBoolean("dockOn", true);
         showSearch = prefs.getBoolean("searchOn", true);
         lockLayout = prefs.getBoolean("lock", false);
+        iconShape = Math.max(0, Math.min(5, prefs.getInt("shape", 0)));
+        themedIcons = prefs.getBoolean("themed", false);
+        showDots = prefs.getBoolean("dotsOn", true);
+        hideStatus = prefs.getBoolean("hideStatus", false);
+        notifDots = prefs.getBoolean("notifDots", true);
+        dtapLock = prefs.getBoolean("dtap", false);
     }
 
     private int[] range(int n) {
@@ -2057,16 +2093,243 @@ public class MainActivity extends Activity {
                 .show();
     }
 
+    // ------------------------------------------------------------------ formes d'icônes, icônes thématiques
+
+    private Path shapePath(int S) {
+        Path p = new Path();
+        switch (iconShape) {
+            case 1:
+                p.addCircle(S / 2f, S / 2f, S / 2f, Path.Direction.CW);
+                break;
+            case 2:
+                p.addRoundRect(new RectF(0, 0, S, S), S * 0.32f, S * 0.32f, Path.Direction.CW);
+                break;
+            case 3:
+                p.addRoundRect(new RectF(0, 0, S, S), S * 0.16f, S * 0.16f, Path.Direction.CW);
+                break;
+            case 4: {
+                float big = S / 2f, small = S * 0.08f;
+                p.addRoundRect(new RectF(0, 0, S, S),
+                        new float[]{big, big, big, big, big, big, small, small}, Path.Direction.CW);
+                break;
+            }
+            case 5:
+                p.addRect(0, 0, S, S, Path.Direction.CW);
+                break;
+            default:
+                p.addRoundRect(new RectF(0, 0, S, S), S * 0.30f, S * 0.30f, Path.Direction.CW);
+                break;
+        }
+        return p;
+    }
+
+    /** Applique la forme choisie et, si possible, le thème Material You aux icônes du système. */
+    private Drawable styleIcon(Drawable d) {
+        if (iconShape == 0 && !themedIcons) return d;
+        try {
+            final int S = 192;
+            Bitmap out = Bitmap.createBitmap(S, S, Bitmap.Config.ARGB_8888);
+            Canvas c = new Canvas(out);
+            c.clipPath(shapePath(S));
+            if (d instanceof AdaptiveIconDrawable) {
+                AdaptiveIconDrawable ad = (AdaptiveIconDrawable) d;
+                int full = Math.round(S * 108f / 72f);
+                int off = (full - S) / 2;
+                Drawable mono = Build.VERSION.SDK_INT >= 33 ? ad.getMonochrome() : null;
+                if (themedIcons && mono != null && Build.VERSION.SDK_INT >= 31) {
+                    c.drawColor(getColor(android.R.color.system_accent1_100));
+                    mono = mono.mutate();
+                    mono.setTint(getColor(android.R.color.system_accent1_700));
+                    mono.setBounds(-off, -off, full - off, full - off);
+                    mono.draw(c);
+                } else {
+                    Drawable bg = ad.getBackground();
+                    Drawable fg = ad.getForeground();
+                    if (bg != null) {
+                        bg.setBounds(-off, -off, full - off, full - off);
+                        bg.draw(c);
+                    }
+                    if (fg != null) {
+                        fg.setBounds(-off, -off, full - off, full - off);
+                        fg.draw(c);
+                    }
+                }
+            } else {
+                if (themedIcons && Build.VERSION.SDK_INT >= 31) {
+                    c.drawColor(getColor(android.R.color.system_accent1_100));
+                } else {
+                    c.drawColor(Color.WHITE);
+                }
+                int pad = S / 6;
+                d.setBounds(pad, pad, S - pad, S - pad);
+                d.draw(c);
+            }
+            return new BitmapDrawable(getResources(), out);
+        } catch (Exception e) {
+            return d;
+        }
+    }
+
+    // ------------------------------------------------------------------ couleurs, barre d'état, gestes
+
+    private int homeText() {
+        return darkText ? 0xFF1F1F23 : Color.WHITE;
+    }
+
+    private void updateWallpaperColors() {
+        if (Build.VERSION.SDK_INT >= 31) {
+            try {
+                WallpaperColors wc = WallpaperManager.getInstance(this)
+                        .getWallpaperColors(WallpaperManager.FLAG_SYSTEM);
+                darkText = wc != null && (wc.getColorHints() & WallpaperColors.HINT_SUPPORTS_DARK_TEXT) != 0;
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private void applySystemUi() {
+        int f = View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION;
+        if (hideStatus) f |= View.SYSTEM_UI_FLAG_FULLSCREEN;
+        if (darkText) {
+            f |= View.SYSTEM_UI_FLAG_LIGHT_STATUS_BAR | View.SYSTEM_UI_FLAG_LIGHT_NAVIGATION_BAR;
+        }
+        getWindow().getDecorView().setSystemUiVisibility(f);
+        if (root != null) root.requestApplyInsets();
+    }
+
+    private void styleGlance() {
+        glanceText.setTextColor(homeText());
+        if (darkText) glanceText.setShadowLayer(0, 0, 0, 0);
+        else glanceText.setShadowLayer(dp(3), 0, dp(1), 0x66000000);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        boolean old = darkText;
+        updateWallpaperColors();
+        if (old != darkText) {
+            styleGlance();
+            applySystemUi();
+            refreshHome();
+        }
+    }
+
+    private boolean isEmptyHomeSpot(float x, float y) {
+        if (!inHomeRegion(y)) return false;
+        CellLayout cl = pageView(pager.getPage());
+        int[] loc = new int[2];
+        for (int i = 0; i < cl.getChildCount(); i++) {
+            View v = cl.getChildAt(i);
+            v.getLocationOnScreen(loc);
+            if (x >= loc[0] && x <= loc[0] + v.getWidth() && y >= loc[1] && y <= loc[1] + v.getHeight()) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private void lockScreen() {
+        DevicePolicyManager dpm = (DevicePolicyManager) getSystemService(DEVICE_POLICY_SERVICE);
+        ComponentName admin = new ComponentName(this, LockAdmin.class);
+        try {
+            if (dpm.isAdminActive(admin)) {
+                dpm.lockNow();
+            } else {
+                Intent i = new Intent(DevicePolicyManager.ACTION_ADD_DEVICE_ADMIN);
+                i.putExtra(DevicePolicyManager.EXTRA_DEVICE_ADMIN, admin);
+                i.putExtra(DevicePolicyManager.EXTRA_ADD_EXPLANATION,
+                        "Permet uniquement de verrouiller l'écran par double appui sur l'accueil.");
+                startActivity(i);
+            }
+        } catch (Exception ignored) {
+        }
+    }
+
+    private boolean notifAccessGranted() {
+        String s = Settings.Secure.getString(getContentResolver(), "enabled_notification_listeners");
+        return s != null && s.contains(getPackageName());
+    }
+
+    private void refreshDotsSafe() {
+        if (drag != null) return;
+        refreshHome();
+        drawerAdapter.notifyDataSetChanged();
+    }
+
+    private void webSearch(String q) {
+        try {
+            Intent i = new Intent(Intent.ACTION_WEB_SEARCH);
+            i.putExtra(SearchManager.QUERY, q);
+            i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+            startActivity(i);
+        } catch (Exception e) {
+            try {
+                startActivity(new Intent(Intent.ACTION_VIEW,
+                        Uri.parse("https://www.google.com/search?q=" + Uri.encode(q)))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    private List<ShortcutInfo> appShortcuts(String pkg) {
+        List<ShortcutInfo> out = new ArrayList<>();
+        try {
+            LauncherApps la = (LauncherApps) getSystemService(LAUNCHER_APPS_SERVICE);
+            LauncherApps.ShortcutQuery q = new LauncherApps.ShortcutQuery();
+            q.setPackage(pkg);
+            q.setQueryFlags(LauncherApps.ShortcutQuery.FLAG_MATCH_DYNAMIC
+                    | LauncherApps.ShortcutQuery.FLAG_MATCH_MANIFEST
+                    | LauncherApps.ShortcutQuery.FLAG_MATCH_PINNED);
+            List<ShortcutInfo> l = la.getShortcuts(q, android.os.Process.myUserHandle());
+            if (l != null) {
+                for (int i = 0; i < l.size() && out.size() < 4; i++) out.add(l.get(i));
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    private void chooseOption(String title, final String[] labels, int current,
+                              final java.util.function.IntConsumer cb) {
+        new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                .setTitle(title)
+                .setSingleChoiceItems(labels, current, (dlg, which) -> {
+                    dlg.dismiss();
+                    cb.accept(which);
+                })
+                .setNegativeButton("Annuler", null)
+                .show();
+    }
+
+    private static String yn(boolean b) {
+        return b ? "oui" : "non";
+    }
+
+    private void toggle(String key, boolean value) {
+        prefs.edit().putBoolean(key, value).apply();
+    }
+
     private void showSettings() {
+        final String[] shapes = {"Système", "Cercle", "Arrondi", "Carré arrondi", "Goutte", "Carré"};
         final String[] labels = {
                 "Colonnes de l'accueil : " + homeCols,
                 "Lignes de l'accueil : " + homeRows,
                 "Colonnes du tiroir : " + drawerCols,
                 "Taille des icônes : " + Math.round(iconScale * 100) + " %",
-                "Noms sous les icônes : " + (showLabels ? "oui" : "non"),
+                "Forme des icônes : " + shapes[iconShape],
+                "Icônes thématiques (Android 13+) : " + yn(themedIcons),
+                "Noms sous les icônes : " + yn(showLabels),
                 "Dock : " + (showDock ? "affiché" : "masqué"),
                 "Barre de recherche : " + (showSearch ? "affichée" : "masquée"),
-                "Disposition verrouillée : " + (lockLayout ? "oui" : "non"),
+                "Indicateur de pages : " + (showDots ? "affiché" : "masqué"),
+                "Barre d'état masquée : " + yn(hideStatus),
+                "Pastilles de notification : " + yn(notifDots),
+                "Double appui pour verrouiller : " + yn(dtapLock),
+                "Disposition verrouillée : " + yn(lockLayout),
                 "Applis masquées…",
                 "Sauvegarder la disposition",
                 "Restaurer une sauvegarde"
@@ -2105,29 +2368,76 @@ public class MainActivity extends Activity {
                                     });
                             break;
                         case 4:
-                            showLabels = !showLabels;
-                            prefs.edit().putBoolean("labels", showLabels).apply();
-                            applySettings();
+                            chooseOption("Forme des icônes", shapes, iconShape, v -> {
+                                iconShape = v;
+                                prefs.edit().putInt("shape", v).apply();
+                                loadApps();
+                                applySettings();
+                            });
                             break;
                         case 5:
-                            showDock = !showDock;
-                            prefs.edit().putBoolean("dockOn", showDock).apply();
+                            themedIcons = !themedIcons;
+                            toggle("themed", themedIcons);
+                            if (themedIcons && Build.VERSION.SDK_INT < 33) {
+                                Toast.makeText(this, "Nécessite Android 13 ou plus", Toast.LENGTH_LONG).show();
+                            }
+                            loadApps();
                             applySettings();
                             break;
                         case 6:
-                            showSearch = !showSearch;
-                            prefs.edit().putBoolean("searchOn", showSearch).apply();
+                            showLabels = !showLabels;
+                            toggle("labels", showLabels);
                             applySettings();
                             break;
                         case 7:
-                            lockLayout = !lockLayout;
-                            prefs.edit().putBoolean("lock", lockLayout).apply();
+                            showDock = !showDock;
+                            toggle("dockOn", showDock);
                             applySettings();
                             break;
                         case 8:
-                            showHiddenApps();
+                            showSearch = !showSearch;
+                            toggle("searchOn", showSearch);
+                            applySettings();
                             break;
                         case 9:
+                            showDots = !showDots;
+                            toggle("dotsOn", showDots);
+                            applySettings();
+                            break;
+                        case 10:
+                            hideStatus = !hideStatus;
+                            toggle("hideStatus", hideStatus);
+                            applySystemUi();
+                            applySettings();
+                            break;
+                        case 11:
+                            notifDots = !notifDots;
+                            toggle("notifDots", notifDots);
+                            if (notifDots && !notifAccessGranted()) {
+                                Toast.makeText(this, "Autorise l'accès aux notifications pour Pixel Launcher",
+                                        Toast.LENGTH_LONG).show();
+                                try {
+                                    startActivity(new Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS));
+                                } catch (Exception ignored) {
+                                }
+                            }
+                            applySettings();
+                            break;
+                        case 12:
+                            dtapLock = !dtapLock;
+                            toggle("dtap", dtapLock);
+                            if (dtapLock) lockScreen();
+                            applySettings();
+                            break;
+                        case 13:
+                            lockLayout = !lockLayout;
+                            toggle("lock", lockLayout);
+                            applySettings();
+                            break;
+                        case 14:
+                            showHiddenApps();
+                            break;
+                        case 15:
                             try {
                                 Intent i = new Intent(Intent.ACTION_CREATE_DOCUMENT);
                                 i.addCategory(Intent.CATEGORY_OPENABLE);
@@ -2469,6 +2779,16 @@ public class MainActivity extends Activity {
         gestures = new android.view.GestureDetector(this,
                 new android.view.GestureDetector.SimpleOnGestureListener() {
                     @Override
+                    public boolean onDoubleTap(MotionEvent e) {
+                        if (dtapLock && !drawerOpen && !feedOpen && drag == null
+                                && isEmptyHomeSpot(e.getRawX(), e.getRawY())) {
+                            lockScreen();
+                            return true;
+                        }
+                        return false;
+                    }
+
+                    @Override
                     public boolean onFling(MotionEvent e1, MotionEvent e2, float vx, float vy) {
                         if (e1 == null || e2 == null) return false;
                         float dy = e2.getY() - e1.getY();
@@ -2569,6 +2889,11 @@ public class MainActivity extends Activity {
         final String k = a.key();
         PopupMenu menu = new PopupMenu(this, anchor);
         Menu m = menu.getMenu();
+        final List<ShortcutInfo> shortcuts = appShortcuts(a.cn.getPackageName());
+        for (int i = 0; i < shortcuts.size(); i++) {
+            CharSequence lbl = shortcuts.get(i).getShortLabel();
+            m.add(0, 100 + i, -10 + i, lbl == null ? "Raccourci" : lbl);
+        }
         if (item != null) {
             m.add(0, 2, 0, "Retirer de l'écran d'accueil");
         } else {
@@ -2590,6 +2915,15 @@ public class MainActivity extends Activity {
             m.add(0, 8, 5, "Rétablir l'icône d'origine");
         }
         menu.setOnMenuItemClickListener(mi -> {
+            if (mi.getItemId() >= 100) {
+                try {
+                    LauncherApps la = (LauncherApps) getSystemService(LAUNCHER_APPS_SERVICE);
+                    la.startShortcut(shortcuts.get(mi.getItemId() - 100), null, null);
+                } catch (Exception e) {
+                    Toast.makeText(this, "Impossible de lancer ce raccourci", Toast.LENGTH_SHORT).show();
+                }
+                return true;
+            }
             switch (mi.getItemId()) {
                 case 1: {
                     Item it = new Item();
