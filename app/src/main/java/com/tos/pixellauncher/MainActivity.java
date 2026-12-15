@@ -14,6 +14,8 @@ import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
+import android.content.res.Resources;
+import android.graphics.drawable.BitmapDrawable;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
 import android.graphics.Bitmap;
@@ -99,6 +101,8 @@ public class MainActivity extends Activity {
     private static final int HOST_ID = 1024;
     private static final int REQ_BIND = 11;
     private static final int REQ_CONFIG = 12;
+    private static final int REQ_ICON = 13;
+    private String pendingIconKey = null;
 
     static class App {
         String label;
@@ -298,6 +302,11 @@ public class MainActivity extends Activity {
             } else {
                 cancelPendingWidget();
             }
+        } else if (requestCode == REQ_ICON) {
+            if (resultCode == RESULT_OK && data != null && data.getData() != null && pendingIconKey != null) {
+                saveCustomIcon(data.getData(), pendingIconKey);
+            }
+            pendingIconKey = null;
         } else if (requestCode == REQ_CONFIG) {
             if (resultCode == RESULT_OK && pendingInfo != null) {
                 placeWidget(pendingId, pendingInfo);
@@ -715,12 +724,22 @@ public class MainActivity extends Activity {
             Intent main = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
             List<ResolveInfo> ris = pm.queryIntentActivities(main, 0);
             final List<App> list = new ArrayList<>();
+            String ppkg = prefs.getString("iconpack", null);
+            Resources packRes = null;
+            Map<String, String> packMap = null;
+            if (ppkg != null) {
+                try {
+                    packRes = pm.getResourcesForApplication(ppkg);
+                    packMap = parseAppFilter(packRes, ppkg);
+                } catch (Exception ignored) {
+                }
+            }
             for (ResolveInfo ri : ris) {
                 if (ri.activityInfo.packageName.equals(getPackageName())) continue;
                 App a = new App();
                 a.label = String.valueOf(ri.loadLabel(pm));
                 a.cn = new ComponentName(ri.activityInfo.packageName, ri.activityInfo.name);
-                a.icon = ri.loadIcon(pm);
+                a.icon = pickIcon(ri, a, packRes, packMap, ppkg);
                 list.add(a);
             }
             final Collator col = Collator.getInstance();
@@ -758,40 +777,200 @@ public class MainActivity extends Activity {
         }
     }
 
+    private App resolveSlot(String[] pkgs, Intent fallback) {
+        for (String p : pkgs) {
+            App a = firstAppOfPackage(p);
+            if (a != null) return a;
+        }
+        if (fallback != null) {
+            ResolveInfo ri = pm.resolveActivity(fallback, PackageManager.MATCH_DEFAULT_ONLY);
+            if (ri != null && ri.activityInfo != null) {
+                App a = firstAppOfPackage(ri.activityInfo.packageName);
+                if (a != null) return a;
+            }
+        }
+        return null;
+    }
+
+    private boolean hasKey(String k) {
+        for (Item it : items) if (!it.widget && k.equals(it.key)) return true;
+        return dockKeys.contains(k);
+    }
+
+    /** Disposition proche d'un Pixel d'origine : dock Téléphone/Messages/Chrome/Appareil photo, rangée Play Store/Gmail/Photos/YouTube. */
     private void applyDefaults() {
         items.clear();
         dockKeys.clear();
         pageCount = 1;
 
-        List<Intent> dockIntents = new ArrayList<>();
-        dockIntents.add(new Intent(Intent.ACTION_DIAL));
-        dockIntents.add(new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:")));
-        dockIntents.add(Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_BROWSER));
-        dockIntents.add(new Intent(MediaStore.ACTION_IMAGE_CAPTURE));
-        for (Intent i : dockIntents) {
-            ResolveInfo ri = pm.resolveActivity(i, PackageManager.MATCH_DEFAULT_ONLY);
-            if (ri == null || ri.activityInfo == null) continue;
-            App a = firstAppOfPackage(ri.activityInfo.packageName);
+        Intent browser = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_BROWSER);
+        Intent gallery = Intent.makeMainSelectorActivity(Intent.ACTION_MAIN, Intent.CATEGORY_APP_GALLERY);
+        App[] dockApps = {
+                resolveSlot(new String[]{"com.google.android.dialer"}, new Intent(Intent.ACTION_DIAL)),
+                resolveSlot(new String[]{"com.google.android.apps.messaging"},
+                        new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:"))),
+                resolveSlot(new String[]{"com.android.chrome"}, browser),
+                resolveSlot(new String[]{"com.google.android.GoogleCamera"},
+                        new Intent(MediaStore.ACTION_IMAGE_CAPTURE))
+        };
+        for (App a : dockApps) {
             if (a != null && !dockKeys.contains(a.key()) && dockKeys.size() < MAX_DOCK) {
                 dockKeys.add(a.key());
             }
         }
 
-        String[] common = {
-                "com.android.vending", "com.android.chrome", "com.google.android.apps.maps",
-                "com.google.android.apps.photos", "com.google.android.youtube",
-                "com.google.android.gm", "com.google.android.calendar",
-                "com.google.android.deskclock", "com.android.settings"
+        App[] homeApps = {
+                resolveSlot(new String[]{"com.android.vending"}, null),
+                resolveSlot(new String[]{"com.google.android.gm"}, null),
+                resolveSlot(new String[]{"com.google.android.apps.photos"}, gallery),
+                resolveSlot(new String[]{"com.google.android.youtube"}, null)
         };
-        for (String p : common) {
-            App a = firstAppOfPackage(p);
-            if (a != null && !dockKeys.contains(a.key())) {
+        for (App a : homeApps) {
+            if (a != null && !hasKey(a.key())) {
                 Item it = new Item();
                 it.key = a.key();
                 placeItem(it);
             }
         }
         saveAll();
+    }
+
+    private void resetHome() {
+        for (Item it : new ArrayList<>(items)) removeItem(it);
+        applyDefaults();
+        refreshHome();
+    }
+
+    // ------------------------------------------------------------------ icônes (packs et icône personnalisée)
+
+    private Map<String, String> parseAppFilter(Resources r, String pkg) {
+        Map<String, String> out = new HashMap<>();
+        try {
+            XmlPullParser p;
+            int id = r.getIdentifier("appfilter", "xml", pkg);
+            if (id != 0) {
+                p = r.getXml(id);
+            } else {
+                p = Xml.newPullParser();
+                p.setInput(r.getAssets().open("appfilter.xml"), "UTF-8");
+            }
+            int ev = p.getEventType();
+            while (ev != XmlPullParser.END_DOCUMENT) {
+                if (ev == XmlPullParser.START_TAG && "item".equals(p.getName())) {
+                    String comp = p.getAttributeValue(null, "component");
+                    String dr = p.getAttributeValue(null, "drawable");
+                    if (comp != null && dr != null) {
+                        int a = comp.indexOf('{');
+                        int b = comp.lastIndexOf('}');
+                        if (a >= 0 && b > a) out.put(comp.substring(a + 1, b), dr);
+                    }
+                }
+                ev = p.next();
+            }
+        } catch (Exception ignored) {
+        }
+        return out;
+    }
+
+    private Drawable pickIcon(ResolveInfo ri, App a, Resources pr, Map<String, String> pk, String ppkg) {
+        String path = prefs.getString("icon_" + a.key(), null);
+        if (path != null) {
+            Bitmap b = BitmapFactory.decodeFile(path);
+            if (b != null) return new BitmapDrawable(getResources(), b);
+        }
+        if (pk != null && pr != null) {
+            String dn = pk.get(a.cn.flattenToString());
+            if (dn == null) dn = pk.get(a.cn.flattenToShortString());
+            if (dn != null) {
+                int rid = pr.getIdentifier(dn, "drawable", ppkg);
+                if (rid != 0) {
+                    try {
+                        Drawable d = pr.getDrawable(rid, null);
+                        if (d != null) return d;
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+        return ri.loadIcon(pm);
+    }
+
+    private void showIconPackPicker() {
+        final List<String> pkgs = new ArrayList<>();
+        final List<String> names = new ArrayList<>();
+        pkgs.add("");
+        names.add("Icônes du système");
+        String[] actions = {"org.adw.launcher.THEMES", "com.novalauncher.THEME",
+                "com.gau.go.launcherex.theme", "com.anddoes.launcher.THEME"};
+        for (String act : actions) {
+            for (ResolveInfo ri : pm.queryIntentActivities(new Intent(act), 0)) {
+                String p = ri.activityInfo.packageName;
+                if (pkgs.contains(p)) continue;
+                pkgs.add(p);
+                names.add(String.valueOf(ri.loadLabel(pm)));
+            }
+        }
+        AlertDialog.Builder b = new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                .setTitle("Pack d'icônes");
+        if (pkgs.size() == 1) {
+            b.setMessage("Aucun pack d'icônes compatible (format Nova / ADW) n'est installé.\n\n"
+                    + "Installe un pack d'icônes de ton choix depuis le Play Store, puis reviens ici pour l'appliquer. "
+                    + "Tu peux aussi changer l'icône d'une seule appli : appui long sur l'icône, puis « Changer l'icône ».");
+            b.setPositiveButton("OK", null);
+        } else {
+            b.setItems(names.toArray(new String[0]), (dlg, which) -> {
+                if (which == 0) prefs.edit().remove("iconpack").apply();
+                else prefs.edit().putString("iconpack", pkgs.get(which)).apply();
+                loadApps();
+            });
+        }
+        b.show();
+    }
+
+    private void chooseIconImage(String key) {
+        pendingIconKey = key;
+        try {
+            Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+            i.addCategory(Intent.CATEGORY_OPENABLE);
+            i.setType("image/*");
+            startActivityForResult(i, REQ_ICON);
+        } catch (Exception e) {
+            Toast.makeText(this, "Aucun sélecteur d'images disponible", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void saveCustomIcon(final Uri uri, final String key) {
+        io.execute(() -> {
+            try {
+                BitmapFactory.Options o = new BitmapFactory.Options();
+                o.inJustDecodeBounds = true;
+                InputStream in = getContentResolver().openInputStream(uri);
+                BitmapFactory.decodeStream(in, null, o);
+                in.close();
+                int s = 1;
+                while (o.outWidth / (s * 2) >= 512) s *= 2;
+                BitmapFactory.Options o2 = new BitmapFactory.Options();
+                o2.inSampleSize = s;
+                in = getContentResolver().openInputStream(uri);
+                Bitmap src = BitmapFactory.decodeStream(in, null, o2);
+                in.close();
+                if (src == null) return;
+                int side = Math.min(src.getWidth(), src.getHeight());
+                Bitmap sq = Bitmap.createBitmap(src, (src.getWidth() - side) / 2,
+                        (src.getHeight() - side) / 2, side, side);
+                Bitmap out = Bitmap.createScaledBitmap(sq, 192, 192, true);
+                java.io.File dir = new java.io.File(getFilesDir(), "icons");
+                dir.mkdirs();
+                java.io.File f = new java.io.File(dir, Integer.toHexString(key.hashCode()) + ".png");
+                java.io.FileOutputStream fo = new java.io.FileOutputStream(f);
+                out.compress(Bitmap.CompressFormat.PNG, 100, fo);
+                fo.close();
+                prefs.edit().putString("icon_" + key, f.getAbsolutePath()).apply();
+                ui.post(this::loadApps);
+            } catch (Exception e) {
+                ui.post(() -> Toast.makeText(this, "Image illisible", Toast.LENGTH_SHORT).show());
+            }
+        });
     }
 
     private App firstAppOfPackage(String pkg) {
@@ -1226,6 +1405,8 @@ public class MainActivity extends Activity {
         labels.add("Ajouter une page");
         if (canDelete) labels.add("Supprimer cette page");
         labels.add("Barre de recherche Google");
+        labels.add("Pack d'icônes");
+        labels.add("Réinitialiser l'accueil (style Pixel)");
         labels.add("Fond d'écran");
 
         new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
@@ -1239,6 +1420,14 @@ public class MainActivity extends Activity {
                         deletePage(cur);
                     } else if (l.equals("Barre de recherche Google")) {
                         startGoogleSearchWidget();
+                    } else if (l.equals("Pack d'icônes")) {
+                        showIconPackPicker();
+                    } else if (l.startsWith("Réinitialiser")) {
+                        new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                                .setMessage("Remplacer les icônes et widgets de l'accueil par la disposition Pixel par défaut ?")
+                                .setPositiveButton("Réinitialiser", (d2, w2) -> resetHome())
+                                .setNegativeButton("Annuler", null)
+                                .show();
                     } else {
                         try {
                             startActivity(Intent.createChooser(new Intent(Intent.ACTION_SET_WALLPAPER),
@@ -1823,6 +2012,10 @@ public class MainActivity extends Activity {
         if (!isSystemApp(a.cn.getPackageName())) {
             m.add(0, 6, 3, "Désinstaller");
         }
+        m.add(0, 7, 4, "Changer l'icône");
+        if (prefs.getString("icon_" + k, null) != null) {
+            m.add(0, 8, 5, "Rétablir l'icône d'origine");
+        }
         menu.setOnMenuItemClickListener(mi -> {
             switch (mi.getItemId()) {
                 case 1: {
@@ -1862,6 +2055,13 @@ public class MainActivity extends Activity {
                                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
                     } catch (Exception ignored) {
                     }
+                    return true;
+                case 7:
+                    chooseIconImage(k);
+                    return true;
+                case 8:
+                    prefs.edit().remove("icon_" + k).apply();
+                    loadApps();
                     return true;
                 default:
                     return false;
