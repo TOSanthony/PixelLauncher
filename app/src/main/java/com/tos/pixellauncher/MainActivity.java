@@ -2,6 +2,11 @@ package com.tos.pixellauncher;
 
 import android.app.Activity;
 import android.app.ActivityOptions;
+import android.app.AlertDialog;
+import android.appwidget.AppWidgetHost;
+import android.appwidget.AppWidgetHostView;
+import android.appwidget.AppWidgetManager;
+import android.appwidget.AppWidgetProviderInfo;
 import android.content.BroadcastReceiver;
 import android.content.ComponentName;
 import android.content.Context;
@@ -11,7 +16,11 @@ import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
 import android.content.pm.PackageManager;
 import android.content.pm.ResolveInfo;
+import android.graphics.Bitmap;
+import android.graphics.BitmapFactory;
+import android.graphics.Canvas;
 import android.graphics.Color;
+import android.graphics.Outline;
 import android.graphics.Typeface;
 import android.graphics.drawable.Drawable;
 import android.graphics.drawable.GradientDrawable;
@@ -20,39 +29,53 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.provider.AlarmClock;
 import android.provider.MediaStore;
 import android.provider.Settings;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.util.LruCache;
+import android.util.Xml;
 import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.Menu;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.ViewOutlineProvider;
 import android.view.Window;
-import android.view.WindowInsets;
 import android.view.animation.DecelerateInterpolator;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.BaseAdapter;
 import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.GridLayout;
 import android.widget.GridView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ListView;
 import android.widget.PopupMenu;
 import android.widget.TextClock;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+import org.xmlpull.v1.XmlPullParser;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.text.Collator;
+import java.text.SimpleDateFormat;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
+import java.util.Date;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Locale;
@@ -60,33 +83,22 @@ import java.util.Map;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.Date;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
-import java.text.SimpleDateFormat;
-import java.io.ByteArrayOutputStream;
-import java.io.IOException;
-import java.io.InputStream;
-import java.net.HttpURLConnection;
-import java.net.URL;
-import android.graphics.Bitmap;
-import android.graphics.BitmapFactory;
-import android.util.LruCache;
-import android.util.Xml;
-import android.widget.ListView;
-import org.xmlpull.v1.XmlPullParser;
 
 /**
- * Lanceur d'applications inspiré du Pixel Launcher :
- * écran d'accueil + dock + barre de recherche en bas, tiroir d'applications
- * (balayage vers le haut), notifications (balayage vers le bas).
+ * Lanceur inspiré du Pixel Launcher : pages d'accueil, icônes déplaçables,
+ * widgets, dock, tiroir d'applications et page d'actualités.
  * Code et visuels originaux, aucun élément Google.
  */
 public class MainActivity extends Activity {
 
     private static final int MAX_DOCK = 4;
-    private static final int MAX_HOME = 20;
+    private static final int MAX_PAGES = 8;
     private static final int COLUMNS = 4;
+    private static final int HOST_ID = 1024;
+    private static final int REQ_BIND = 11;
+    private static final int REQ_CONFIG = 12;
 
     static class App {
         String label;
@@ -98,17 +110,42 @@ public class MainActivity extends Activity {
         }
     }
 
+    /** Un élément de l'accueil : une icône d'appli ou un widget. */
+    static class Item {
+        boolean widget;
+        String key;
+        int widgetId;
+        int page, col, row;
+        int sx = 1, sy = 1;
+    }
+
+    /** État d'un glisser-déposer en cours. */
+    static class Drag {
+        App app;
+        Item item;
+        int src; // 0 = tiroir, 1 = accueil, 2 = dock
+        View srcView;
+        ImageView ghost;
+        float offX, offY, startX, startY;
+        boolean moved;
+        int sx = 1, sy = 1;
+    }
+
     private PackageManager pm;
     private SharedPreferences prefs;
     private final List<App> apps = new ArrayList<>();
     private final Map<String, App> byKey = new HashMap<>();
     private final List<App> filtered = new ArrayList<>();
-    private final List<String> homeKeys = new ArrayList<>();
+    private final List<Item> items = new ArrayList<>();
     private final List<String> dockKeys = new ArrayList<>();
+    private int pageCount = 1;
 
     private FrameLayout root;
     private LinearLayout homeLayer;
-    private GridLayout homeGrid;
+    private PagedScroll pager;
+    private LinearLayout pagesRow;
+    private LinearLayout dots;
+    private int lastDotPage = -1;
     private LinearLayout dock;
     private LinearLayout searchPill;
     private FrameLayout drawer;
@@ -116,6 +153,20 @@ public class MainActivity extends Activity {
     private EditText drawerSearch;
     private GridView drawerGrid;
     private BaseAdapter drawerAdapter;
+    private LinearLayout dragBar;
+    private TextView barRemove, barInfo, barUninstall;
+    private View dropHint;
+
+    private AppWidgetHost host;
+    private AppWidgetManager awm;
+    private int pendingId = -1;
+    private AppWidgetProviderInfo pendingInfo = null;
+
+    private Drag drag;
+    private float lastX, lastY;
+    private long lastDownTime;
+    private int edgeDir = 0;
+    private int downPagerX = 0;
 
     private boolean drawerOpen = false;
     private boolean downAtTop = true;
@@ -133,6 +184,25 @@ public class MainActivity extends Activity {
         }
     };
 
+    private final Runnable edgeRun = new Runnable() {
+        @Override
+        public void run() {
+            if (drag == null || edgeDir == 0) return;
+            int cur = pager.getPage();
+            int tgt = cur + edgeDir;
+            if (tgt < 0) return;
+            if (tgt >= pageCount) {
+                if (pageCount >= MAX_PAGES) return;
+                pageCount++;
+                newPageView();
+                updateDots(true);
+                saveAll();
+            }
+            pager.goToPage(tgt, true);
+            ui.postDelayed(this, 800);
+        }
+    };
+
     // ------------------------------------------------------------------ cycle de vie
 
     @Override
@@ -140,6 +210,8 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         pm = getPackageManager();
         prefs = getSharedPreferences("launcher", MODE_PRIVATE);
+        awm = AppWidgetManager.getInstance(this);
+        host = new AppWidgetHost(this, HOST_ID);
 
         Window w = getWindow();
         w.getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
@@ -165,6 +237,24 @@ public class MainActivity extends Activity {
     }
 
     @Override
+    protected void onStart() {
+        super.onStart();
+        try {
+            host.startListening();
+        } catch (Exception ignored) {
+        }
+    }
+
+    @Override
+    protected void onStop() {
+        super.onStop();
+        try {
+            host.stopListening();
+        } catch (Exception ignored) {
+        }
+    }
+
+    @Override
     protected void onDestroy() {
         super.onDestroy();
         try {
@@ -172,6 +262,7 @@ public class MainActivity extends Activity {
         } catch (Exception ignored) {
         }
         io.shutdown();
+        net.shutdown();
     }
 
     @Override
@@ -180,6 +271,7 @@ public class MainActivity extends Activity {
         if (Intent.ACTION_MAIN.equals(intent.getAction())) {
             if (drawerOpen) closeDrawer();
             if (feedOpen) closeFeed();
+            if (drag == null) pager.goToPage(0, true);
         }
     }
 
@@ -193,10 +285,32 @@ public class MainActivity extends Activity {
         // Sur l'écran d'accueil, "retour" ne fait rien (comportement d'un lanceur)
     }
 
+    @Override
+    protected void onActivityResult(int requestCode, int resultCode, Intent data) {
+        super.onActivityResult(requestCode, resultCode, data);
+        if (requestCode == REQ_BIND) {
+            if (resultCode == RESULT_OK && pendingInfo != null) {
+                afterBind(pendingId, pendingInfo);
+            } else {
+                cancelPendingWidget();
+            }
+        } else if (requestCode == REQ_CONFIG) {
+            if (resultCode == RESULT_OK && pendingInfo != null) {
+                placeWidget(pendingId, pendingInfo);
+            } else {
+                cancelPendingWidget();
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ interface
 
     private int dp(float v) {
         return Math.round(v * getResources().getDisplayMetrics().density);
+    }
+
+    private int screenW() {
+        return getResources().getDisplayMetrics().widthPixels;
     }
 
     private void buildUi() {
@@ -239,15 +353,22 @@ public class MainActivity extends Activity {
         homeLayer.addView(glance, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
-        // grille des icônes de l'accueil
-        FrameLayout homeArea = new FrameLayout(this);
-        homeGrid = new GridLayout(this);
-        homeGrid.setColumnCount(COLUMNS);
-        homeGrid.setPadding(dp(8), dp(8), dp(8), 0);
-        homeArea.addView(homeGrid, new FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
-        homeLayer.addView(homeArea, new LinearLayout.LayoutParams(
+        // pages d'accueil
+        pager = new PagedScroll(this);
+        pagesRow = new LinearLayout(this);
+        pagesRow.setOrientation(LinearLayout.HORIZONTAL);
+        pager.addView(pagesRow, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        pager.setOnScrollChangeListener((v, x, y, ox, oy) -> updateDots(false));
+        homeLayer.addView(pager, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // indicateur de pages
+        dots = new LinearLayout(this);
+        dots.setOrientation(LinearLayout.HORIZONTAL);
+        dots.setGravity(Gravity.CENTER);
+        homeLayer.addView(dots, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(18)));
 
         // dock
         dock = new LinearLayout(this);
@@ -384,7 +505,16 @@ public class MainActivity extends Activity {
 
             @Override
             public View getView(int position, View convertView, ViewGroup parent) {
-                return makeCell(filtered.get(position), true, true);
+                final App a = filtered.get(position);
+                View c = makeCell(a, true, true);
+                c.setOnLongClickListener(v -> {
+                    Drag d = new Drag();
+                    d.app = a;
+                    d.src = 0;
+                    beginDrag(d, v);
+                    return true;
+                });
+                return c;
             }
         };
         drawerGrid.setAdapter(drawerAdapter);
@@ -395,15 +525,51 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
 
         buildFeed();
+
+        // ---- barre de dépose (Retirer / Infos / Désinstaller)
+        dragBar = new LinearLayout(this);
+        dragBar.setOrientation(LinearLayout.HORIZONTAL);
+        dragBar.setBackgroundColor(0xCC101012);
+        dragBar.setVisibility(View.GONE);
+        barRemove = barButton("Retirer");
+        barInfo = barButton("Infos");
+        barUninstall = barButton("Désinstaller");
+        dragBar.addView(barRemove, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        dragBar.addView(barInfo, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        dragBar.addView(barUninstall, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        root.addView(dragBar, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+
+        // ---- repère de case pendant le glisser
+        dropHint = new View(this);
+        GradientDrawable hintBg = new GradientDrawable();
+        hintBg.setColor(0x33FFFFFF);
+        hintBg.setStroke(dp(2), 0x88FFFFFF);
+        hintBg.setCornerRadius(dp(16));
+        dropHint.setBackground(hintBg);
+        dropHint.setVisibility(View.GONE);
+        root.addView(dropHint, new FrameLayout.LayoutParams(dp(60), dp(60)));
+
         applyInsets();
     }
 
+    private TextView barButton(String text) {
+        TextView t = new TextView(this);
+        t.setText(text);
+        t.setTextColor(Color.WHITE);
+        t.setTextSize(14);
+        t.setGravity(Gravity.CENTER);
+        t.setPadding(dp(8), dp(16), dp(8), dp(16));
+        return t;
+    }
+
     private void applyInsets() {
-        homeLayer.setPadding(dp(8), insetTop, dp(8), 0);
+        homeLayer.setPadding(0, insetTop, 0, 0);
         LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) searchPill.getLayoutParams();
         lp.bottomMargin = dp(16) + insetBottom;
         searchPill.setLayoutParams(lp);
         drawerContent.setPadding(0, insetTop > 0 ? insetTop / 2 : 0, 0, insetBottom);
+        dragBar.setPadding(0, insetTop, 0, 0);
         if (feedHeader != null) {
             feedHeader.setPadding(dp(20), insetTop + dp(16), dp(12), dp(8));
             feedList.setPadding(dp(12), dp(8), dp(12), dp(16) + insetBottom);
@@ -415,7 +581,7 @@ public class MainActivity extends Activity {
     private View makeCell(App a, boolean withLabel, boolean inDrawer) {
         LinearLayout cell = new LinearLayout(this);
         cell.setOrientation(LinearLayout.VERTICAL);
-        cell.setGravity(Gravity.CENTER_HORIZONTAL);
+        cell.setGravity(inDrawer ? Gravity.CENTER_HORIZONTAL : Gravity.CENTER);
         cell.setPadding(dp(2), dp(6), dp(2), dp(6));
 
         ImageView iv = new ImageView(this);
@@ -440,38 +606,95 @@ public class MainActivity extends Activity {
         }
 
         cell.setOnClickListener(v -> launch(a, v));
-        cell.setOnLongClickListener(v -> {
-            showMenu(v, a);
-            return true;
-        });
         return cell;
     }
 
+    private CellLayout newPageView() {
+        CellLayout cl = new CellLayout(this);
+        cl.setPadding(dp(12), dp(4), dp(12), dp(4));
+        cl.setOnLongClickListener(v -> {
+            showHomeMenu();
+            return true;
+        });
+        pagesRow.addView(cl, new LinearLayout.LayoutParams(screenW(), ViewGroup.LayoutParams.MATCH_PARENT));
+        return cl;
+    }
+
+    private CellLayout pageView(int p) {
+        return (CellLayout) pagesRow.getChildAt(Math.max(0, Math.min(p, pagesRow.getChildCount() - 1)));
+    }
+
     private void refreshHome() {
-        homeGrid.removeAllViews();
-        for (String k : homeKeys) {
-            App a = byKey.get(k);
-            if (a == null) continue;
-            View c = makeCell(a, true, false);
-            GridLayout.LayoutParams lp = new GridLayout.LayoutParams(
-                    GridLayout.spec(GridLayout.UNDEFINED),
-                    GridLayout.spec(GridLayout.UNDEFINED, GridLayout.FILL, 1f));
-            lp.width = 0;
-            lp.height = ViewGroup.LayoutParams.WRAP_CONTENT;
-            lp.setMargins(0, dp(6), 0, dp(6));
-            homeGrid.addView(c, lp);
+        final int keep = pager.getPage();
+        pagesRow.removeAllViews();
+        for (int p = 0; p < pageCount; p++) newPageView();
+
+        for (Item it : new ArrayList<>(items)) {
+            View v;
+            if (it.widget) {
+                v = makeWidgetView(it);
+                if (v == null) {
+                    try {
+                        host.deleteAppWidgetId(it.widgetId);
+                    } catch (Exception ignored) {
+                    }
+                    items.remove(it);
+                    continue;
+                }
+            } else {
+                final App a = byKey.get(it.key);
+                if (a == null) continue; // appli absente : on garde la donnée sans l'afficher
+                v = makeCell(a, true, false);
+                final Item fit = it;
+                v.setOnLongClickListener(view -> {
+                    Drag d = new Drag();
+                    d.app = a;
+                    d.item = fit;
+                    d.src = 1;
+                    beginDrag(d, view);
+                    return true;
+                });
+            }
+            pageView(it.page).addView(v, new CellLayout.LP(it.col, it.row, it.sx, it.sy));
         }
 
         dock.removeAllViews();
         for (String k : dockKeys) {
-            App a = byKey.get(k);
+            final App a = byKey.get(k);
             if (a == null) continue;
             View c = makeCell(a, false, false);
+            c.setOnLongClickListener(view -> {
+                Drag d = new Drag();
+                d.app = a;
+                d.src = 2;
+                beginDrag(d, view);
+                return true;
+            });
             dock.addView(c, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        }
+        updateDots(true);
+        pager.post(() -> pager.goToPage(keep, false));
+    }
+
+    private void updateDots(boolean force) {
+        int cur = pager.getPage();
+        if (!force && cur == lastDotPage && dots.getChildCount() == pageCount) return;
+        lastDotPage = cur;
+        dots.removeAllViews();
+        dots.setVisibility(pageCount > 1 ? View.VISIBLE : View.INVISIBLE);
+        for (int i = 0; i < pageCount; i++) {
+            View d = new View(this);
+            GradientDrawable g = new GradientDrawable();
+            g.setShape(GradientDrawable.OVAL);
+            g.setColor(i == cur ? 0xFFFFFFFF : 0x66FFFFFF);
+            d.setBackground(g);
+            LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(dp(6), dp(6));
+            lp.setMargins(dp(3), 0, dp(3), 0);
+            dots.addView(d, lp);
         }
     }
 
-    // ------------------------------------------------------------------ chargement des applications
+    // ------------------------------------------------------------------ données
 
     private void loadApps() {
         io.execute(() -> {
@@ -504,23 +727,20 @@ public class MainActivity extends Activity {
         byKey.clear();
         for (App a : apps) byKey.put(a.key(), a);
 
-        if (!prefs.contains("home")) {
+        if (!prefs.contains("items") && !prefs.contains("home")) {
             applyDefaults();
         } else {
-            readList("home", homeKeys);
-            readList("dock", dockKeys);
-            homeKeys.retainAll(byKey.keySet());
-            dockKeys.retainAll(byKey.keySet());
+            loadAll();
         }
         refreshHome();
         filterDrawer(drawerSearch.getText().toString());
     }
 
     private void applyDefaults() {
-        homeKeys.clear();
+        items.clear();
         dockKeys.clear();
+        pageCount = 1;
 
-        // dock : téléphone, messages, navigateur, appareil photo
         List<Intent> dockIntents = new ArrayList<>();
         dockIntents.add(new Intent(Intent.ACTION_DIAL));
         dockIntents.add(new Intent(Intent.ACTION_SENDTO, Uri.parse("smsto:")));
@@ -535,7 +755,6 @@ public class MainActivity extends Activity {
             }
         }
 
-        // accueil : applis courantes si présentes
         String[] common = {
                 "com.android.vending", "com.android.chrome", "com.google.android.apps.maps",
                 "com.google.android.apps.photos", "com.google.android.youtube",
@@ -544,11 +763,13 @@ public class MainActivity extends Activity {
         };
         for (String p : common) {
             App a = firstAppOfPackage(p);
-            if (a != null && !dockKeys.contains(a.key()) && !homeKeys.contains(a.key())) {
-                homeKeys.add(a.key());
+            if (a != null && !dockKeys.contains(a.key())) {
+                Item it = new Item();
+                it.key = a.key();
+                placeItem(it);
             }
         }
-        saveLists();
+        saveAll();
     }
 
     private App firstAppOfPackage(String pkg) {
@@ -558,18 +779,690 @@ public class MainActivity extends Activity {
         return null;
     }
 
-    private void readList(String name, List<String> out) {
-        out.clear();
-        String s = prefs.getString(name, "");
-        if (s == null || s.isEmpty()) return;
-        Collections.addAll(out, s.split(";"));
+    private void loadAll() {
+        items.clear();
+        dockKeys.clear();
+        pageCount = Math.max(1, prefs.getInt("pages", 1));
+        String s = prefs.getString("items", null);
+        try {
+            if (s != null) {
+                JSONArray arr = new JSONArray(s);
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject o = arr.getJSONObject(i);
+                    Item it = new Item();
+                    it.widget = o.optBoolean("w", false);
+                    if (it.widget) it.widgetId = o.getInt("id");
+                    else it.key = o.getString("k");
+                    it.page = o.optInt("p", 0);
+                    it.col = o.optInt("c", 0);
+                    it.row = o.optInt("r", 0);
+                    it.sx = o.optInt("sx", 1);
+                    it.sy = o.optInt("sy", 1);
+                    items.add(it);
+                    pageCount = Math.max(pageCount, it.page + 1);
+                }
+            } else {
+                // migration depuis l'ancienne version (liste simple)
+                String old = prefs.getString("home", "");
+                if (old != null && !old.isEmpty()) {
+                    for (String k : old.split(";")) {
+                        Item it = new Item();
+                        it.key = k;
+                        placeItem(it);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        String d = prefs.getString("dock", "");
+        if (d != null && !d.isEmpty()) Collections.addAll(dockKeys, d.split(";"));
+        pageCount = Math.min(pageCount, MAX_PAGES);
     }
 
-    private void saveLists() {
+    private void saveAll() {
+        JSONArray arr = new JSONArray();
+        try {
+            for (Item it : items) {
+                JSONObject o = new JSONObject();
+                o.put("w", it.widget);
+                if (it.widget) o.put("id", it.widgetId);
+                else o.put("k", it.key);
+                o.put("p", it.page);
+                o.put("c", it.col);
+                o.put("r", it.row);
+                o.put("sx", it.sx);
+                o.put("sy", it.sy);
+                arr.put(o);
+            }
+        } catch (Exception ignored) {
+        }
         prefs.edit()
-                .putString("home", TextUtils.join(";", homeKeys))
+                .putString("items", arr.toString())
+                .putInt("pages", pageCount)
                 .putString("dock", TextUtils.join(";", dockKeys))
                 .apply();
+    }
+
+    // ------------------------------------------------------------------ grille : placement
+
+    private boolean occupies(Item o) {
+        return o.widget || byKey.containsKey(o.key);
+    }
+
+    private boolean isFree(int page, int col, int row, int sx, int sy, Item ignore) {
+        if (col < 0 || row < 0 || col + sx > CellLayout.COLS || row + sy > CellLayout.ROWS) return false;
+        for (Item o : items) {
+            if (o == ignore || o.page != page || !occupies(o)) continue;
+            if (col < o.col + o.sx && o.col < col + sx && row < o.row + o.sy && o.row < row + sy) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private int[] findFree(int page, int sx, int sy, Item ignore) {
+        for (int r = 0; r + sy <= CellLayout.ROWS; r++) {
+            for (int c = 0; c + sx <= CellLayout.COLS; c++) {
+                if (isFree(page, c, r, sx, sy, ignore)) return new int[]{c, r};
+            }
+        }
+        return null;
+    }
+
+    private int[] nearestFree(int page, int col, int row, int sx, int sy, Item ignore) {
+        int[] best = null;
+        int bestD = Integer.MAX_VALUE;
+        for (int r = 0; r + sy <= CellLayout.ROWS; r++) {
+            for (int c = 0; c + sx <= CellLayout.COLS; c++) {
+                if (!isFree(page, c, r, sx, sy, ignore)) continue;
+                int d = Math.abs(c - col) + Math.abs(r - row);
+                if (d < bestD) {
+                    bestD = d;
+                    best = new int[]{c, r};
+                }
+            }
+        }
+        return best;
+    }
+
+    /** Place l'élément sur la page courante, sinon une autre, sinon crée une page. */
+    private boolean placeItem(Item it) {
+        int cur = Math.min(pager == null ? 0 : pager.getPage(), pageCount - 1);
+        List<Integer> order = new ArrayList<>();
+        order.add(cur);
+        for (int p = 0; p < pageCount; p++) if (p != cur) order.add(p);
+        for (int p : order) {
+            int[] s = findFree(p, it.sx, it.sy, null);
+            if (s != null) {
+                it.page = p;
+                it.col = s[0];
+                it.row = s[1];
+                items.add(it);
+                return true;
+            }
+        }
+        if (pageCount >= MAX_PAGES) return false;
+        pageCount++;
+        it.page = pageCount - 1;
+        it.col = 0;
+        it.row = 0;
+        items.add(it);
+        return true;
+    }
+
+    private void removeItem(Item it) {
+        items.remove(it);
+        if (it.widget) {
+            try {
+                host.deleteAppWidgetId(it.widgetId);
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------ glisser-déposer
+
+    private Bitmap snapshot(View v) {
+        Bitmap b = Bitmap.createBitmap(Math.max(1, v.getWidth()), Math.max(1, v.getHeight()),
+                Bitmap.Config.ARGB_8888);
+        try {
+            v.draw(new Canvas(b));
+        } catch (Exception ignored) {
+        }
+        return b;
+    }
+
+    private void beginDrag(Drag d, View src) {
+        if (drag != null) return;
+        drag = d;
+        d.srcView = src;
+        d.startX = lastX;
+        d.startY = lastY;
+        if (d.item != null) {
+            d.sx = d.item.sx;
+            d.sy = d.item.sy;
+        }
+
+        // annule le toucher pour les vues (liste, widget, pager…)
+        MotionEvent c = MotionEvent.obtain(lastDownTime, SystemClock.uptimeMillis(),
+                MotionEvent.ACTION_CANCEL, lastX, lastY, 0);
+        super.dispatchTouchEvent(c);
+        c.recycle();
+
+        Bitmap bmp = snapshot(src);
+        ImageView g = new ImageView(this);
+        g.setImageBitmap(bmp);
+        g.setAlpha(0.92f);
+        g.setScaleX(1.08f);
+        g.setScaleY(1.08f);
+        root.addView(g, new FrameLayout.LayoutParams(bmp.getWidth(), bmp.getHeight()));
+        d.ghost = g;
+
+        int[] sl = new int[2];
+        src.getLocationOnScreen(sl);
+        d.offX = Math.max(0, Math.min(lastX - sl[0], bmp.getWidth()));
+        d.offY = Math.max(0, Math.min(lastY - sl[1], bmp.getHeight()));
+        positionGhost(lastX, lastY);
+
+        if (d.src != 0) src.setVisibility(View.INVISIBLE);
+    }
+
+    private void positionGhost(float x, float y) {
+        int[] rl = new int[2];
+        root.getLocationOnScreen(rl);
+        drag.ghost.setTranslationX(x - drag.offX - rl[0]);
+        drag.ghost.setTranslationY(y - drag.offY - rl[1]);
+    }
+
+    private void updateDrag(float x, float y) {
+        Drag d = drag;
+        positionGhost(x, y);
+        if (!d.moved) {
+            if (Math.hypot(x - d.startX, y - d.startY) < dp(12)) return;
+            d.moved = true;
+            if (d.src == 0) closeDrawer();
+            barRemove.setVisibility(d.src == 0 ? View.INVISIBLE : View.VISIBLE);
+            boolean isWidget = d.item != null && d.item.widget;
+            barInfo.setVisibility(isWidget ? View.INVISIBLE : View.VISIBLE);
+            barUninstall.setVisibility(isWidget ? View.INVISIBLE : View.VISIBLE);
+            dragBar.setVisibility(View.VISIBLE);
+        }
+
+        // défilement automatique sur les bords
+        int sw = root.getWidth();
+        int zone = dp(36);
+        int dir = x < zone ? -1 : (x > sw - zone ? 1 : 0);
+        if (dir != 0 && !inHomeRegion(y)) dir = 0;
+        if (dir != edgeDir) {
+            edgeDir = dir;
+            ui.removeCallbacks(edgeRun);
+            if (dir != 0) ui.postDelayed(edgeRun, 600);
+        }
+
+        // surbrillance
+        highlightBar(-1);
+        dropHint.setVisibility(View.GONE);
+        if (y <= dragBar.getBottom()) {
+            highlightBar((int) (x / (sw / 3f)));
+        } else if (isAppDrag(d) && inDockRegion(y)) {
+            // dépose dans le dock
+        } else if (inHomeRegion(y)) {
+            int[] s = targetSpot(d, x, y);
+            if (s != null) {
+                CellLayout cl = pageView(s[0]);
+                int[] loc = new int[2];
+                cl.getLocationOnScreen(loc);
+                int[] rl = new int[2];
+                root.getLocationOnScreen(rl);
+                float cw = cl.cellW(), ch = cl.cellH();
+                FrameLayout.LayoutParams lp = (FrameLayout.LayoutParams) dropHint.getLayoutParams();
+                lp.width = Math.round(cw * d.sx);
+                lp.height = Math.round(ch * d.sy);
+                dropHint.setLayoutParams(lp);
+                dropHint.setTranslationX(loc[0] - rl[0] + cl.getPaddingLeft() + s[1] * cw);
+                dropHint.setTranslationY(loc[1] - rl[1] + cl.getPaddingTop() + s[2] * ch);
+                dropHint.setVisibility(View.VISIBLE);
+            }
+        }
+    }
+
+    private void highlightBar(int idx) {
+        barRemove.setBackgroundColor(idx == 0 ? 0x55FFFFFF : 0);
+        barInfo.setBackgroundColor(idx == 1 ? 0x55FFFFFF : 0);
+        barUninstall.setBackgroundColor(idx == 2 ? 0x55FFFFFF : 0);
+    }
+
+    private boolean isAppDrag(Drag d) {
+        return !(d.item != null && d.item.widget);
+    }
+
+    private boolean inHomeRegion(float y) {
+        int[] l = new int[2];
+        pager.getLocationOnScreen(l);
+        return y >= l[1] && y <= l[1] + pager.getHeight();
+    }
+
+    private boolean inDockRegion(float y) {
+        int[] l = new int[2];
+        dock.getLocationOnScreen(l);
+        return y >= l[1] - dp(8) && y <= l[1] + dock.getHeight() + dp(8);
+    }
+
+    /** Renvoie {page, col, row} de la case libre la plus proche du doigt, ou null. */
+    private int[] targetSpot(Drag d, float x, float y) {
+        int page = Math.min(pager.getPage(), pageCount - 1);
+        CellLayout cl = pageView(page);
+        int[] loc = new int[2];
+        cl.getLocationOnScreen(loc);
+        float cw = cl.cellW(), ch = cl.cellH();
+        if (cw <= 0 || ch <= 0) return null;
+        int col, row;
+        if (d.item != null && d.item.widget) {
+            col = Math.round((x - d.offX - loc[0] - cl.getPaddingLeft()) / cw);
+            row = Math.round((y - d.offY - loc[1] - cl.getPaddingTop()) / ch);
+        } else {
+            col = (int) Math.floor((x - loc[0] - cl.getPaddingLeft()) / cw);
+            row = (int) Math.floor((y - loc[1] - cl.getPaddingTop()) / ch);
+        }
+        col = Math.max(0, Math.min(col, CellLayout.COLS - d.sx));
+        row = Math.max(0, Math.min(row, CellLayout.ROWS - d.sy));
+        int[] s = nearestFree(page, col, row, d.sx, d.sy, d.item);
+        return s == null ? null : new int[]{page, s[0], s[1]};
+    }
+
+    private void endDrag(float x, float y, boolean commit) {
+        Drag d = drag;
+        drag = null;
+        ui.removeCallbacks(edgeRun);
+        edgeDir = 0;
+        int barBottom = dragBar.getBottom();
+        root.removeView(d.ghost);
+        dropHint.setVisibility(View.GONE);
+        dragBar.setVisibility(View.GONE);
+        highlightBar(-1);
+
+        if (!d.moved) {
+            d.srcView.setVisibility(View.VISIBLE);
+            if (commit) showItemMenu(d);
+            return;
+        }
+
+        boolean handled = false;
+        if (commit) {
+            if (y <= barBottom) {
+                handled = dropOnBar(d, x);
+            } else if (isAppDrag(d) && inDockRegion(y)) {
+                handled = dropOnDock(d, x);
+            } else if (inHomeRegion(y)) {
+                handled = dropOnHome(d, x, y);
+            }
+        }
+        if (handled) {
+            saveAll();
+            refreshHome();
+        } else {
+            d.srcView.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private boolean dropOnBar(Drag d, float x) {
+        int idx = (int) (x / (root.getWidth() / 3f));
+        if (idx == 0) {
+            if (d.src == 1) {
+                removeItem(d.item);
+                return true;
+            }
+            if (d.src == 2) {
+                dockKeys.remove(d.app.key());
+                return true;
+            }
+            return false;
+        }
+        if (d.app == null) return false;
+        String pkg = d.app.cn.getPackageName();
+        try {
+            if (idx == 1) {
+                startActivity(new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:" + pkg)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } else if (!isSystemApp(pkg)) {
+                startActivity(new Intent(Intent.ACTION_DELETE, Uri.parse("package:" + pkg))
+                        .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
+            } else {
+                Toast.makeText(this, "Appli système : désinstallation impossible", Toast.LENGTH_SHORT).show();
+            }
+        } catch (Exception ignored) {
+        }
+        return false;
+    }
+
+    private boolean dropOnDock(Drag d, float x) {
+        String k = d.app.key();
+        List<String> nd = new ArrayList<>(dockKeys);
+        boolean wasIn = nd.remove(k);
+        if (!wasIn && nd.size() >= MAX_DOCK) {
+            Toast.makeText(this, "Le dock est plein", Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        float slot = dock.getWidth() / (float) Math.max(1, nd.size() + 1);
+        int idx = Math.max(0, Math.min((int) (x / slot), nd.size()));
+        nd.add(idx, k);
+        dockKeys.clear();
+        dockKeys.addAll(nd);
+        if (d.src == 1) items.remove(d.item);
+        return true;
+    }
+
+    private boolean dropOnHome(Drag d, float x, float y) {
+        int[] s = targetSpot(d, x, y);
+        if (s == null) {
+            Toast.makeText(this, "Pas de place sur cette page", Toast.LENGTH_SHORT).show();
+            return false;
+        }
+        if (d.src == 1) {
+            d.item.page = s[0];
+            d.item.col = s[1];
+            d.item.row = s[2];
+        } else {
+            Item it = new Item();
+            it.key = d.app.key();
+            it.page = s[0];
+            it.col = s[1];
+            it.row = s[2];
+            items.add(it);
+            if (d.src == 2) dockKeys.remove(d.app.key());
+        }
+        return true;
+    }
+
+    private void showItemMenu(Drag d) {
+        if (d.item != null && d.item.widget) {
+            PopupMenu m = new PopupMenu(this, d.srcView);
+            m.getMenu().add(0, 1, 0, "Retirer le widget");
+            m.setOnMenuItemClickListener(i -> {
+                removeItem(d.item);
+                saveAll();
+                refreshHome();
+                return true;
+            });
+            m.show();
+        } else {
+            showMenu(d.srcView, d.app, d.item);
+        }
+    }
+
+    // ------------------------------------------------------------------ menu de l'accueil
+
+    private void showHomeMenu() {
+        if (drag != null) return;
+        final int cur = pager.getPage();
+        boolean empty = true;
+        for (Item it : items) if (it.page == cur && occupies(it)) empty = false;
+        final boolean canDelete = empty && pageCount > 1;
+
+        List<String> labels = new ArrayList<>();
+        labels.add("Widgets");
+        labels.add("Ajouter une page");
+        if (canDelete) labels.add("Supprimer cette page");
+        labels.add("Fond d'écran");
+
+        new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                .setItems(labels.toArray(new String[0]), (dlg, which) -> {
+                    String l = labels.get(which);
+                    if (l.equals("Widgets")) {
+                        showWidgetPicker();
+                    } else if (l.equals("Ajouter une page")) {
+                        addPage();
+                    } else if (l.equals("Supprimer cette page")) {
+                        deletePage(cur);
+                    } else {
+                        try {
+                            startActivity(Intent.createChooser(new Intent(Intent.ACTION_SET_WALLPAPER),
+                                    "Fond d'écran"));
+                        } catch (Exception ignored) {
+                        }
+                    }
+                })
+                .show();
+    }
+
+    private void addPage() {
+        if (pageCount >= MAX_PAGES) {
+            Toast.makeText(this, "Nombre maximal de pages atteint", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        pageCount++;
+        saveAll();
+        refreshHome();
+        final int last = pageCount - 1;
+        pager.postDelayed(() -> pager.goToPage(last, true), 100);
+    }
+
+    private void deletePage(int p) {
+        if (pageCount <= 1) return;
+        for (Item it : items) {
+            if (it.page > p) it.page--;
+        }
+        pageCount--;
+        saveAll();
+        refreshHome();
+    }
+
+    // ------------------------------------------------------------------ widgets
+
+    private void showWidgetPicker() {
+        final List<AppWidgetProviderInfo> list = new ArrayList<>();
+        for (AppWidgetProviderInfo p : awm.getInstalledProviders()) {
+            if ((p.widgetCategory & AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN) != 0) {
+                list.add(p);
+            }
+        }
+        final Collator col = Collator.getInstance();
+        Collections.sort(list, new Comparator<AppWidgetProviderInfo>() {
+            @Override
+            public int compare(AppWidgetProviderInfo a, AppWidgetProviderInfo b) {
+                String x = a.provider.getPackageName() + a.loadLabel(pm);
+                String y = b.provider.getPackageName() + b.loadLabel(pm);
+                return col.compare(x, y);
+            }
+        });
+        if (list.isEmpty()) {
+            Toast.makeText(this, "Aucun widget disponible", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        ListView lv = new ListView(this);
+        lv.setAdapter(new BaseAdapter() {
+            @Override
+            public int getCount() {
+                return list.size();
+            }
+
+            @Override
+            public Object getItem(int i) {
+                return list.get(i);
+            }
+
+            @Override
+            public long getItemId(int i) {
+                return i;
+            }
+
+            @Override
+            public View getView(int i, View cv, ViewGroup parent) {
+                AppWidgetProviderInfo p = list.get(i);
+                LinearLayout row = new LinearLayout(MainActivity.this);
+                row.setOrientation(LinearLayout.HORIZONTAL);
+                row.setGravity(Gravity.CENTER_VERTICAL);
+                row.setPadding(dp(16), dp(8), dp(16), dp(8));
+
+                ImageView iv = new ImageView(MainActivity.this);
+                iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                Drawable pv = null;
+                try {
+                    pv = p.loadPreviewImage(MainActivity.this, 0);
+                    if (pv == null) pv = p.loadIcon(MainActivity.this, 0);
+                } catch (Exception ignored) {
+                }
+                if (pv != null) iv.setImageDrawable(pv);
+                row.addView(iv, new LinearLayout.LayoutParams(dp(72), dp(56)));
+
+                LinearLayout textCol = new LinearLayout(MainActivity.this);
+                textCol.setOrientation(LinearLayout.VERTICAL);
+                textCol.setPadding(dp(14), 0, 0, 0);
+                TextView t = new TextView(MainActivity.this);
+                t.setText(p.loadLabel(pm));
+                t.setTextColor(Color.WHITE);
+                t.setTextSize(16);
+                textCol.addView(t);
+                TextView sub = new TextView(MainActivity.this);
+                String appName;
+                try {
+                    appName = String.valueOf(pm.getApplicationLabel(
+                            pm.getApplicationInfo(p.provider.getPackageName(), 0)));
+                } catch (Exception e) {
+                    appName = p.provider.getPackageName();
+                }
+                int[] sp = widgetSpan(p);
+                sub.setText(appName + " · " + sp[0] + "×" + sp[1]);
+                sub.setTextColor(0xFF9E9EA6);
+                sub.setTextSize(12);
+                textCol.addView(sub);
+                row.addView(textCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+                return row;
+            }
+        });
+
+        final AlertDialog dlg = new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                .setTitle("Widgets")
+                .setView(lv)
+                .setNegativeButton("Annuler", null)
+                .create();
+        lv.setOnItemClickListener((p, v, pos, id) -> {
+            dlg.dismiss();
+            addWidget(list.get(pos));
+        });
+        dlg.show();
+    }
+
+    /** Taille en cases (colonnes, lignes) d'un widget. */
+    private int[] widgetSpan(AppWidgetProviderInfo p) {
+        int sx, sy;
+        if (Build.VERSION.SDK_INT >= 31 && p.targetCellWidth > 0 && p.targetCellHeight > 0) {
+            sx = p.targetCellWidth;
+            sy = p.targetCellHeight;
+        } else {
+            float den = getResources().getDisplayMetrics().density;
+            sx = (int) Math.ceil((p.minWidth / den + 30) / 70.0);
+            sy = (int) Math.ceil((p.minHeight / den + 30) / 70.0);
+        }
+        sx = Math.max(1, Math.min(sx, CellLayout.COLS));
+        sy = Math.max(1, Math.min(sy, CellLayout.ROWS));
+        return new int[]{sx, sy};
+    }
+
+    private void addWidget(AppWidgetProviderInfo info) {
+        int id = host.allocateAppWidgetId();
+        pendingId = id;
+        pendingInfo = info;
+        boolean bound = false;
+        try {
+            bound = awm.bindAppWidgetIdIfAllowed(id, info.provider);
+        } catch (Exception ignored) {
+        }
+        if (bound) {
+            afterBind(id, info);
+            return;
+        }
+        Intent i = new Intent(AppWidgetManager.ACTION_APPWIDGET_BIND);
+        i.putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id);
+        i.putExtra(AppWidgetManager.EXTRA_APPWIDGET_PROVIDER, info.provider);
+        try {
+            startActivityForResult(i, REQ_BIND);
+        } catch (Exception e) {
+            cancelPendingWidget();
+            Toast.makeText(this, "Impossible d'ajouter ce widget", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void afterBind(int id, AppWidgetProviderInfo info) {
+        if (info.configure != null) {
+            try {
+                host.startAppWidgetConfigureActivityForResult(this, id, 0, REQ_CONFIG, null);
+                return;
+            } catch (Exception ignored) {
+            }
+        }
+        placeWidget(id, info);
+    }
+
+    private void cancelPendingWidget() {
+        if (pendingId != -1) {
+            try {
+                host.deleteAppWidgetId(pendingId);
+            } catch (Exception ignored) {
+            }
+        }
+        pendingId = -1;
+        pendingInfo = null;
+    }
+
+    private void placeWidget(int id, AppWidgetProviderInfo info) {
+        int[] sp = widgetSpan(info);
+        Item it = new Item();
+        it.widget = true;
+        it.widgetId = id;
+        it.sx = sp[0];
+        it.sy = sp[1];
+        pendingId = -1;
+        pendingInfo = null;
+        if (!placeItem(it)) {
+            try {
+                host.deleteAppWidgetId(id);
+            } catch (Exception ignored) {
+            }
+            Toast.makeText(this, "Pas de place pour ce widget", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        saveAll();
+        refreshHome();
+        final int p = it.page;
+        pager.postDelayed(() -> pager.goToPage(p, true), 100);
+    }
+
+    private View makeWidgetView(final Item it) {
+        AppWidgetProviderInfo info = awm.getAppWidgetInfo(it.widgetId);
+        if (info == null) return null;
+        final AppWidgetHostView hv = host.createView(this, it.widgetId, info);
+        hv.setAppWidget(it.widgetId, info);
+        final WidgetFrame f = new WidgetFrame(this);
+        f.setPadding(dp(4), dp(4), dp(4), dp(4));
+        f.addView(hv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        f.setOutlineProvider(new ViewOutlineProvider() {
+            @Override
+            public void getOutline(View v, Outline o) {
+                o.setRoundRect(dp(4), dp(4), v.getWidth() - dp(4), v.getHeight() - dp(4), dp(20));
+            }
+        });
+        f.setClipToOutline(true);
+        f.setOnLongPress(() -> {
+            Drag d = new Drag();
+            d.item = it;
+            d.src = 1;
+            beginDrag(d, f);
+        });
+        f.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (r - l != or - ol || b - t != ob - ot) {
+                float den = getResources().getDisplayMetrics().density;
+                int w = Math.round((r - l - dp(8)) / den);
+                int h = Math.round((b - t - dp(8)) / den);
+                try {
+                    hv.updateAppWidgetSize(null, w, h, w, h);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+        return f;
     }
 
     // ------------------------------------------------------------------ tiroir
@@ -645,7 +1538,8 @@ public class MainActivity extends Activity {
                         float dy = e2.getY() - e1.getY();
                         float dx = e2.getX() - e1.getX();
                         if (Math.abs(dx) > Math.abs(dy) * 1.5f) {
-                            if (!drawerOpen && !feedOpen && dx > dp(80) && vx > 600) {
+                            if (!drawerOpen && !feedOpen && downPagerX == 0
+                                    && dx > dp(80) && vx > 600) {
                                 openFeed();
                                 return true;
                             }
@@ -676,8 +1570,23 @@ public class MainActivity extends Activity {
 
     @Override
     public boolean dispatchTouchEvent(MotionEvent ev) {
-        if (ev.getActionMasked() == MotionEvent.ACTION_DOWN) {
+        lastX = ev.getRawX();
+        lastY = ev.getRawY();
+        int action = ev.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN) {
+            lastDownTime = ev.getDownTime();
             downAtTop = drawerOpen && drawerAtTop();
+            downPagerX = pager.getScrollX();
+        }
+        if (drag != null) {
+            if (action == MotionEvent.ACTION_MOVE) {
+                updateDrag(lastX, lastY);
+            } else if (action == MotionEvent.ACTION_UP) {
+                endDrag(lastX, lastY, true);
+            } else if (action == MotionEvent.ACTION_CANCEL) {
+                endDrag(lastX, lastY, false);
+            }
+            return true;
         }
         gestures.onTouchEvent(ev);
         return super.dispatchTouchEvent(ev);
@@ -719,11 +1628,11 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void showMenu(View anchor, App a) {
+    private void showMenu(View anchor, final App a, final Item item) {
         final String k = a.key();
         PopupMenu menu = new PopupMenu(this, anchor);
         Menu m = menu.getMenu();
-        if (homeKeys.contains(k)) {
+        if (item != null) {
             m.add(0, 2, 0, "Retirer de l'écran d'accueil");
         } else {
             m.add(0, 1, 0, "Ajouter à l'écran d'accueil");
@@ -737,24 +1646,26 @@ public class MainActivity extends Activity {
         if (!isSystemApp(a.cn.getPackageName())) {
             m.add(0, 6, 3, "Désinstaller");
         }
-        menu.setOnMenuItemClickListener(item -> {
-            switch (item.getItemId()) {
-                case 1:
-                    if (homeKeys.size() >= MAX_HOME) {
+        menu.setOnMenuItemClickListener(mi -> {
+            switch (mi.getItemId()) {
+                case 1: {
+                    Item it = new Item();
+                    it.key = k;
+                    if (!placeItem(it)) {
                         Toast.makeText(this, "L'écran d'accueil est plein", Toast.LENGTH_SHORT).show();
-                    } else {
-                        homeKeys.add(k);
+                        return true;
                     }
                     break;
+                }
                 case 2:
-                    homeKeys.remove(k);
+                    removeItem(item);
                     break;
                 case 3:
                     if (dockKeys.size() >= MAX_DOCK) {
                         Toast.makeText(this, "Le dock est plein", Toast.LENGTH_SHORT).show();
-                    } else {
-                        dockKeys.add(k);
+                        return true;
                     }
+                    dockKeys.add(k);
                     break;
                 case 4:
                     dockKeys.remove(k);
@@ -778,7 +1689,7 @@ public class MainActivity extends Activity {
                 default:
                     return false;
             }
-            saveLists();
+            saveAll();
             refreshHome();
             return true;
         });

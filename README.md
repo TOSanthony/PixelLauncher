@@ -3,7 +3,8 @@
 Lanceur Android inspiré du Pixel Launcher : date en haut, icônes d'accueil, dock de 4 applis,
 barre de recherche en bas, tiroir d'applications (balayage vers le haut), notifications (balayage vers le bas).
 Balayage vers la droite sur l'accueil : page « Actualités » (flux RSS franceinfo, Le Monde, Numerama, Frandroid ; modifiables dans `FEEDS`).
-Appui long sur une icône : ajouter/retirer de l'accueil ou du dock, infos, désinstaller.
+Appui long sur une icône : glisser pour la déplacer (accueil, dock, autre page) ou la lâcher sur Retirer / Infos / Désinstaller ; sans bouger, menu contextuel.
+Appui long sur le fond : widgets, ajouter/supprimer une page, fond d'écran.
 
 ## Obtenir l'APK
 1. Crée un dépôt GitHub et pousse ce dossier (branche `main`).
