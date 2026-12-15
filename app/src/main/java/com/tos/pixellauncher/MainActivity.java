@@ -148,6 +148,10 @@ public class MainActivity extends Activity {
     private int lastDotPage = -1;
     private LinearLayout dock;
     private LinearLayout searchPill;
+    private FrameLayout searchSlot;
+    private View searchWidgetView;
+    private int searchWidgetId = -1;
+    private boolean pendingIsSearch = false;
     private FrameLayout drawer;
     private LinearLayout drawerContent;
     private EditText drawerSearch;
@@ -415,10 +419,20 @@ public class MainActivity extends Activity {
         searchPill.addView(mic, new LinearLayout.LayoutParams(dp(24), dp(24)));
         searchPill.setOnClickListener(v -> openDrawer(true));
 
+        searchPill.setOnLongClickListener(v -> {
+            new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                    .setItems(new String[]{"Utiliser le widget de recherche Google"},
+                            (dlg, which) -> startGoogleSearchWidget())
+                    .show();
+            return true;
+        });
+        searchSlot = new FrameLayout(this);
+        searchSlot.addView(searchPill, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(52), Gravity.CENTER_VERTICAL));
         LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT, dp(52));
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(60));
         pillLp.setMargins(dp(16), dp(8), dp(16), dp(16));
-        homeLayer.addView(searchPill, pillLp);
+        homeLayer.addView(searchSlot, pillLp);
 
         // ---- tiroir d'applications
         drawer = new FrameLayout(this);
@@ -565,9 +579,9 @@ public class MainActivity extends Activity {
 
     private void applyInsets() {
         homeLayer.setPadding(0, insetTop, 0, 0);
-        LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) searchPill.getLayoutParams();
+        LinearLayout.LayoutParams lp = (LinearLayout.LayoutParams) searchSlot.getLayoutParams();
         lp.bottomMargin = dp(16) + insetBottom;
-        searchPill.setLayoutParams(lp);
+        searchSlot.setLayoutParams(lp);
         drawerContent.setPadding(0, insetTop > 0 ? insetTop / 2 : 0, 0, insetBottom);
         dragBar.setPadding(0, insetTop, 0, 0);
         if (feedHeader != null) {
@@ -734,6 +748,14 @@ public class MainActivity extends Activity {
         }
         refreshHome();
         filterDrawer(drawerSearch.getText().toString());
+        if (searchWidgetView == null) {
+            searchWidgetId = prefs.getInt("searchWid", -1);
+            showSearchWidget();
+            if (searchWidgetId == -1 && !prefs.getBoolean("searchAsked", false)) {
+                prefs.edit().putBoolean("searchAsked", true).apply();
+                if (findGoogleSearchProvider() != null) startGoogleSearchWidget();
+            }
+        }
     }
 
     private void applyDefaults() {
@@ -1203,6 +1225,7 @@ public class MainActivity extends Activity {
         labels.add("Widgets");
         labels.add("Ajouter une page");
         if (canDelete) labels.add("Supprimer cette page");
+        labels.add("Barre de recherche Google");
         labels.add("Fond d'écran");
 
         new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
@@ -1214,6 +1237,8 @@ public class MainActivity extends Activity {
                         addPage();
                     } else if (l.equals("Supprimer cette page")) {
                         deletePage(cur);
+                    } else if (l.equals("Barre de recherche Google")) {
+                        startGoogleSearchWidget();
                     } else {
                         try {
                             startActivity(Intent.createChooser(new Intent(Intent.ACTION_SET_WALLPAPER),
@@ -1250,36 +1275,50 @@ public class MainActivity extends Activity {
     // ------------------------------------------------------------------ widgets
 
     private void showWidgetPicker() {
-        final List<AppWidgetProviderInfo> list = new ArrayList<>();
+        final List<AppWidgetProviderInfo> all = new ArrayList<>();
         for (AppWidgetProviderInfo p : awm.getInstalledProviders()) {
             if ((p.widgetCategory & AppWidgetProviderInfo.WIDGET_CATEGORY_HOME_SCREEN) != 0) {
-                list.add(p);
+                all.add(p);
             }
         }
-        final Collator col = Collator.getInstance();
-        Collections.sort(list, new Comparator<AppWidgetProviderInfo>() {
+        final Collator collator = Collator.getInstance();
+        Collections.sort(all, new Comparator<AppWidgetProviderInfo>() {
             @Override
             public int compare(AppWidgetProviderInfo a, AppWidgetProviderInfo b) {
                 String x = a.provider.getPackageName() + a.loadLabel(pm);
                 String y = b.provider.getPackageName() + b.loadLabel(pm);
-                return col.compare(x, y);
+                return collator.compare(x, y);
             }
         });
-        if (list.isEmpty()) {
+        if (all.isEmpty()) {
             Toast.makeText(this, "Aucun widget disponible", Toast.LENGTH_SHORT).show();
             return;
         }
 
-        ListView lv = new ListView(this);
-        lv.setAdapter(new BaseAdapter() {
+        final List<AppWidgetProviderInfo> shown = new ArrayList<>(all);
+        final Map<AppWidgetProviderInfo, String> appNames = new HashMap<>();
+        final Map<AppWidgetProviderInfo, String> haystack = new HashMap<>();
+        for (AppWidgetProviderInfo p : all) {
+            String appName;
+            try {
+                appName = String.valueOf(pm.getApplicationLabel(
+                        pm.getApplicationInfo(p.provider.getPackageName(), 0)));
+            } catch (Exception e) {
+                appName = p.provider.getPackageName();
+            }
+            appNames.put(p, appName);
+            haystack.put(p, (String.valueOf(p.loadLabel(pm)) + " " + appName).toLowerCase(Locale.getDefault()));
+        }
+
+        final BaseAdapter adapter = new BaseAdapter() {
             @Override
             public int getCount() {
-                return list.size();
+                return shown.size();
             }
 
             @Override
             public Object getItem(int i) {
-                return list.get(i);
+                return shown.get(i);
             }
 
             @Override
@@ -1289,7 +1328,7 @@ public class MainActivity extends Activity {
 
             @Override
             public View getView(int i, View cv, ViewGroup parent) {
-                AppWidgetProviderInfo p = list.get(i);
+                AppWidgetProviderInfo p = shown.get(i);
                 LinearLayout row = new LinearLayout(MainActivity.this);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER_VERTICAL);
@@ -1315,32 +1354,76 @@ public class MainActivity extends Activity {
                 t.setTextSize(16);
                 textCol.addView(t);
                 TextView sub = new TextView(MainActivity.this);
-                String appName;
-                try {
-                    appName = String.valueOf(pm.getApplicationLabel(
-                            pm.getApplicationInfo(p.provider.getPackageName(), 0)));
-                } catch (Exception e) {
-                    appName = p.provider.getPackageName();
-                }
                 int[] sp = widgetSpan(p);
-                sub.setText(appName + " · " + sp[0] + "×" + sp[1]);
+                sub.setText(appNames.get(p) + " · " + sp[0] + "×" + sp[1]);
                 sub.setTextColor(0xFF9E9EA6);
                 sub.setTextSize(12);
                 textCol.addView(sub);
                 row.addView(textCol, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                 return row;
             }
+        };
+
+        LinearLayout box = new LinearLayout(this);
+        box.setOrientation(LinearLayout.VERTICAL);
+
+        EditText search = new EditText(this);
+        search.setHint("Rechercher un widget (météo, horloge…)");
+        search.setHintTextColor(0xFFAAAAAA);
+        search.setTextColor(Color.WHITE);
+        search.setTextSize(15);
+        search.setSingleLine(true);
+        GradientDrawable sbg = new GradientDrawable();
+        sbg.setColor(0xFF38383D);
+        sbg.setCornerRadius(dp(24));
+        search.setBackground(sbg);
+        Drawable lens = getDrawable(R.drawable.ic_search).mutate();
+        lens.setTint(0xFFCCCCCC);
+        search.setCompoundDrawablesRelativeWithIntrinsicBounds(lens, null, null, null);
+        search.setCompoundDrawablePadding(dp(10));
+        search.setPadding(dp(16), 0, dp(16), 0);
+        LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(48));
+        slp.setMargins(dp(16), dp(8), dp(16), dp(8));
+        box.addView(search, slp);
+
+        ListView lv = new ListView(this);
+        lv.setAdapter(adapter);
+        box.addView(lv, new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT,
+                Math.round(getResources().getDisplayMetrics().heightPixels * 0.55f)));
+
+        search.addTextChangedListener(new TextWatcher() {
+            @Override
+            public void beforeTextChanged(CharSequence s, int a, int b, int c) {
+            }
+
+            @Override
+            public void onTextChanged(CharSequence s, int a, int b, int c) {
+                String q = s.toString().trim().toLowerCase(Locale.getDefault());
+                shown.clear();
+                for (AppWidgetProviderInfo p : all) {
+                    if (q.isEmpty() || haystack.get(p).contains(q)) shown.add(p);
+                }
+                adapter.notifyDataSetChanged();
+            }
+
+            @Override
+            public void afterTextChanged(Editable s) {
+            }
         });
 
         final AlertDialog dlg = new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
                 .setTitle("Widgets")
-                .setView(lv)
+                .setView(box)
                 .setNegativeButton("Annuler", null)
                 .create();
         lv.setOnItemClickListener((p, v, pos, id) -> {
             dlg.dismiss();
-            addWidget(list.get(pos));
+            pendingIsSearch = false;
+            addWidget(shown.get(pos));
         });
+        dlg.getWindow().setSoftInputMode(
+                android.view.WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE);
         dlg.show();
     }
 
@@ -1396,6 +1479,7 @@ public class MainActivity extends Activity {
     }
 
     private void cancelPendingWidget() {
+        pendingIsSearch = false;
         if (pendingId != -1) {
             try {
                 host.deleteAppWidgetId(pendingId);
@@ -1407,6 +1491,15 @@ public class MainActivity extends Activity {
     }
 
     private void placeWidget(int id, AppWidgetProviderInfo info) {
+        if (pendingIsSearch) {
+            pendingIsSearch = false;
+            pendingId = -1;
+            pendingInfo = null;
+            searchWidgetId = id;
+            prefs.edit().putInt("searchWid", id).apply();
+            showSearchWidget();
+            return;
+        }
         int[] sp = widgetSpan(info);
         Item it = new Item();
         it.widget = true;
@@ -1463,6 +1556,90 @@ public class MainActivity extends Activity {
             }
         });
         return f;
+    }
+
+
+    // ------------------------------------------------------------------ widget de recherche Google (barre du bas)
+
+    private AppWidgetProviderInfo findGoogleSearchProvider() {
+        AppWidgetProviderInfo best = null;
+        int bestScore = 0;
+        for (AppWidgetProviderInfo p : awm.getInstalledProviders()) {
+            if (!"com.google.android.googlequicksearchbox".equals(p.provider.getPackageName())) continue;
+            String cls = p.provider.getClassName().toLowerCase(Locale.ROOT);
+            String lbl = String.valueOf(p.loadLabel(pm)).toLowerCase(Locale.ROOT).trim();
+            int score = 0;
+            if (cls.contains("searchwidgetprovider")) score = 3;
+            else if (lbl.equals("recherche") || lbl.equals("search") || lbl.equals("recherche google")
+                    || lbl.equals("google search")) score = 2;
+            else if (cls.contains("search") && !cls.contains("weather")) score = 1;
+            if (score > bestScore) {
+                bestScore = score;
+                best = p;
+            }
+        }
+        return best;
+    }
+
+    private void startGoogleSearchWidget() {
+        if (searchWidgetId != -1) {
+            Toast.makeText(this, "Le widget de recherche est déjà en place (appui long dessus pour le retirer)",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        AppWidgetProviderInfo info = findGoogleSearchProvider();
+        if (info == null) {
+            Toast.makeText(this, "Widget de recherche Google introuvable : l'appli Google est-elle installée ?",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        pendingIsSearch = true;
+        addWidget(info);
+    }
+
+    private void showSearchWidget() {
+        if (searchWidgetView != null) {
+            searchSlot.removeView(searchWidgetView);
+            searchWidgetView = null;
+        }
+        searchPill.setVisibility(View.VISIBLE);
+        if (searchWidgetId == -1) return;
+        AppWidgetProviderInfo info = awm.getAppWidgetInfo(searchWidgetId);
+        if (info == null) {
+            searchWidgetId = -1;
+            prefs.edit().remove("searchWid").apply();
+            return;
+        }
+        final AppWidgetHostView hv = host.createView(this, searchWidgetId, info);
+        hv.setAppWidget(searchWidgetId, info);
+        final WidgetFrame f = new WidgetFrame(this);
+        f.addView(hv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        f.setOnLongPress(() -> new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                .setItems(new String[]{"Retirer le widget de recherche"}, (dlg, which) -> {
+                    try {
+                        host.deleteAppWidgetId(searchWidgetId);
+                    } catch (Exception ignored) {
+                    }
+                    searchWidgetId = -1;
+                    prefs.edit().remove("searchWid").apply();
+                    showSearchWidget();
+                }).show());
+        f.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (r - l != or - ol || b - t != ob - ot) {
+                float den = getResources().getDisplayMetrics().density;
+                int w = Math.round((r - l) / den);
+                int h = Math.round((b - t) / den);
+                try {
+                    hv.updateAppWidgetSize(null, w, h, w, h);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+        searchSlot.addView(f, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        searchWidgetView = f;
+        searchPill.setVisibility(View.GONE);
     }
 
     // ------------------------------------------------------------------ tiroir
