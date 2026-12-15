@@ -153,6 +153,11 @@ public class MainActivity extends Activity {
     private LinearLayout dock;
     private LinearLayout searchPill;
     private FrameLayout searchSlot;
+    private FrameLayout glanceSlot;
+    private TextClock glanceText;
+    private View glanceWidgetView;
+    private int glanceWidgetId = -1;
+    private boolean pendingIsGlance = false;
     private View searchWidgetView;
     private int searchWidgetId = -1;
     private boolean pendingIsSearch = false;
@@ -363,7 +368,11 @@ public class MainActivity extends Activity {
                 }
             }
         });
-        homeLayer.addView(glance, new LinearLayout.LayoutParams(
+        glanceText = glance;
+        glanceSlot = new FrameLayout(this);
+        glanceSlot.addView(glance, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        homeLayer.addView(glanceSlot, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
 
         // pages d'accueil
@@ -767,14 +776,23 @@ public class MainActivity extends Activity {
         }
         refreshHome();
         filterDrawer(drawerSearch.getText().toString());
+        if (glanceWidgetView == null) {
+            glanceWidgetId = prefs.getInt("glanceWid", -1);
+            showGlanceWidget();
+        }
+        boolean askedSearch = false;
         if (searchWidgetView == null) {
             searchWidgetId = prefs.getInt("searchWid", -1);
             showSearchWidget();
             if (searchWidgetId == -1 && !prefs.getBoolean("searchAsked", false)) {
                 prefs.edit().putBoolean("searchAsked", true).apply();
-                if (findGoogleSearchProvider() != null) startGoogleSearchWidget();
+                if (findGoogleSearchProvider() != null) {
+                    startGoogleSearchWidget();
+                    askedSearch = true;
+                }
             }
         }
+        if (!askedSearch) askGlanceOnce();
     }
 
     private App resolveSlot(String[] pkgs, Intent fallback) {
@@ -1404,6 +1422,7 @@ public class MainActivity extends Activity {
         labels.add("Widgets");
         labels.add("Ajouter une page");
         if (canDelete) labels.add("Supprimer cette page");
+        labels.add("En un coup d'œil (Pixel)");
         labels.add("Barre de recherche Google");
         labels.add("Pack d'icônes");
         labels.add("Réinitialiser l'accueil (style Pixel)");
@@ -1418,6 +1437,8 @@ public class MainActivity extends Activity {
                         addPage();
                     } else if (l.equals("Supprimer cette page")) {
                         deletePage(cur);
+                    } else if (l.startsWith("En un coup")) {
+                        startGlanceWidget();
                     } else if (l.equals("Barre de recherche Google")) {
                         startGoogleSearchWidget();
                     } else if (l.equals("Pack d'icônes")) {
@@ -1609,6 +1630,7 @@ public class MainActivity extends Activity {
         lv.setOnItemClickListener((p, v, pos, id) -> {
             dlg.dismiss();
             pendingIsSearch = false;
+            pendingIsGlance = false;
             addWidget(shown.get(pos));
         });
         dlg.getWindow().setSoftInputMode(
@@ -1668,7 +1690,9 @@ public class MainActivity extends Activity {
     }
 
     private void cancelPendingWidget() {
+        boolean wasSearch = pendingIsSearch;
         pendingIsSearch = false;
+        pendingIsGlance = false;
         if (pendingId != -1) {
             try {
                 host.deleteAppWidgetId(pendingId);
@@ -1677,6 +1701,7 @@ public class MainActivity extends Activity {
         }
         pendingId = -1;
         pendingInfo = null;
+        if (wasSearch) ui.post(this::askGlanceOnce);
     }
 
     private void placeWidget(int id, AppWidgetProviderInfo info) {
@@ -1687,6 +1712,16 @@ public class MainActivity extends Activity {
             searchWidgetId = id;
             prefs.edit().putInt("searchWid", id).apply();
             showSearchWidget();
+            askGlanceOnce();
+            return;
+        }
+        if (pendingIsGlance) {
+            pendingIsGlance = false;
+            pendingId = -1;
+            pendingInfo = null;
+            glanceWidgetId = id;
+            prefs.edit().putInt("glanceWid", id).apply();
+            showGlanceWidget();
             return;
         }
         int[] sp = widgetSpan(info);
@@ -1829,6 +1864,95 @@ public class MainActivity extends Activity {
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
         searchWidgetView = f;
         searchPill.setVisibility(View.GONE);
+    }
+
+
+    // ------------------------------------------------------------------ widget « En un coup d'œil » (haut de l'accueil)
+
+    private AppWidgetProviderInfo findGlanceProvider() {
+        AppWidgetProviderInfo best = null;
+        int bestScore = 0;
+        for (AppWidgetProviderInfo p : awm.getInstalledProviders()) {
+            String cls = p.provider.getClassName().toLowerCase(Locale.ROOT);
+            String lbl = String.valueOf(p.loadLabel(pm)).toLowerCase(Locale.ROOT);
+            int score = 0;
+            if (lbl.contains("coup d") || lbl.contains("at a glance")) score = 3;
+            else if (cls.contains("ataglance") || cls.contains("smartspace")) score = 2;
+            if (score > bestScore) {
+                bestScore = score;
+                best = p;
+            }
+        }
+        return best;
+    }
+
+    private void askGlanceOnce() {
+        if (glanceWidgetId != -1 || prefs.getBoolean("glanceAsked", false)) return;
+        prefs.edit().putBoolean("glanceAsked", true).apply();
+        if (findGlanceProvider() != null) startGlanceWidget();
+    }
+
+    private void startGlanceWidget() {
+        if (glanceWidgetId != -1) {
+            Toast.makeText(this, "Le widget est déjà en place (appui long dessus pour le retirer)",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        AppWidgetProviderInfo info = findGlanceProvider();
+        if (info == null) {
+            Toast.makeText(this, "Widget « En un coup d'œil » introuvable sur ce téléphone (réservé aux Pixel). La date reste affichée.",
+                    Toast.LENGTH_LONG).show();
+            return;
+        }
+        pendingIsGlance = true;
+        addWidget(info);
+    }
+
+    private void showGlanceWidget() {
+        if (glanceWidgetView != null) {
+            glanceSlot.removeView(glanceWidgetView);
+            glanceWidgetView = null;
+        }
+        glanceText.setVisibility(View.VISIBLE);
+        if (glanceWidgetId == -1) return;
+        AppWidgetProviderInfo info = awm.getAppWidgetInfo(glanceWidgetId);
+        if (info == null) {
+            glanceWidgetId = -1;
+            prefs.edit().remove("glanceWid").apply();
+            return;
+        }
+        final AppWidgetHostView hv = host.createView(this, glanceWidgetId, info);
+        hv.setAppWidget(glanceWidgetId, info);
+        final WidgetFrame f = new WidgetFrame(this);
+        f.addView(hv, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT));
+        f.setOnLongPress(() -> new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
+                .setItems(new String[]{"Retirer le widget"}, (dlg, which) -> {
+                    try {
+                        host.deleteAppWidgetId(glanceWidgetId);
+                    } catch (Exception ignored) {
+                    }
+                    glanceWidgetId = -1;
+                    prefs.edit().remove("glanceWid").apply();
+                    showGlanceWidget();
+                }).show());
+        f.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (r - l != or - ol || b - t != ob - ot) {
+                float den = getResources().getDisplayMetrics().density;
+                int w = Math.round((r - l) / den);
+                int h = Math.round((b - t) / den);
+                try {
+                    hv.updateAppWidgetSize(null, w, h, w, h);
+                } catch (Exception ignored) {
+                }
+            }
+        });
+        FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(88));
+        lp.setMargins(dp(12), dp(12), dp(12), 0);
+        glanceSlot.addView(f, lp);
+        glanceWidgetView = f;
+        glanceText.setVisibility(View.GONE);
     }
 
     // ------------------------------------------------------------------ tiroir
