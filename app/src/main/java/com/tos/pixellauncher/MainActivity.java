@@ -855,8 +855,22 @@ public class MainActivity extends Activity {
 
     private void resetHome() {
         for (Item it : new ArrayList<>(items)) removeItem(it);
+        try {
+            if (searchWidgetId != -1) host.deleteAppWidgetId(searchWidgetId);
+            if (glanceWidgetId != -1) host.deleteAppWidgetId(glanceWidgetId);
+        } catch (Exception ignored) {
+        }
+        searchWidgetId = -1;
+        glanceWidgetId = -1;
+        prefs.edit().remove("searchWid").remove("glanceWid")
+                .putBoolean("searchAsked", true).putBoolean("glanceAsked", false).apply();
         applyDefaults();
         refreshHome();
+        showSearchWidget();
+        showGlanceWidget();
+        // widgets Pixel par défaut : recherche Google en bas, puis « En un coup d'œil » en haut
+        if (findGoogleSearchProvider() != null) startGoogleSearchWidget();
+        else askGlanceOnce();
     }
 
     // ------------------------------------------------------------------ icônes (packs et icône personnalisée)
@@ -1445,7 +1459,7 @@ public class MainActivity extends Activity {
                         showIconPackPicker();
                     } else if (l.startsWith("Réinitialiser")) {
                         new AlertDialog.Builder(this, AlertDialog.THEME_DEVICE_DEFAULT_DARK)
-                                .setMessage("Remplacer les icônes et widgets de l'accueil par la disposition Pixel par défaut ?")
+                                .setMessage("Remplacer les icônes et widgets de l'accueil par la disposition Pixel par défaut (recherche Google en bas, « En un coup d'œil » en haut si disponible) ? Android te demandera d'autoriser chaque widget.")
                                 .setPositiveButton("Réinitialiser", (d2, w2) -> resetHome())
                                 .setNegativeButton("Annuler", null)
                                 .show();
